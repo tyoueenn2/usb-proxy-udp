@@ -1,5 +1,11 @@
 name: Build and test
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+  schedule:
+    - cron: '45 4 * * 1'
 permissions:
   contents: read
 concurrency:
@@ -8,15 +14,16 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux / ${{ matrix.compiler }}
-    runs-on: ubuntu-24.04
+    name: Linux / ${{ matrix.runner }} / ${{ matrix.compiler }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {compiler: GCC, cxx: g++}
-          - {compiler: Clang, cxx: clang++}
+          - {runner: ubuntu-24.04, compiler: GCC, cxx: g++}
+          - {runner: ubuntu-24.04, compiler: Clang, cxx: clang++}
+          - {runner: ubuntu-24.04-arm, compiler: GCC, cxx: g++}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,25 +32,66 @@ jobs:
       - name: Install USB build dependencies
         run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev libjsoncpp-dev
       - name: Build live proxy and standalone replay
-        run: make -j2 CXX=${{ matrix.cxx }}
+        shell: bash
+        run: make -j2 CXX=${{ matrix.cxx }} 2>&1 | tee build-output.log
       - name: Protocol, mixer, transaction, UDP and Python client regressions
         shell: bash
         run: |
           set -o pipefail
           make test CXX=${{ matrix.cxx }} 2>&1 | tee test-output.log
-      - name: HID parser and movement ledger sanitizers
+      - name: HID, movement, recording and USB lifecycle sanitizers
+        if: matrix.compiler == 'Clang'
+        shell: bash
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
+          exec > >(tee sanitizer-output.log) 2>&1
           ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/protocol_test.cpp -o tests/protocol-test-sanitized
           ./tests/protocol-test-sanitized
           ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DMOUSE_MIXER_TEST_STUBS -I. -Itests tests/mixer_test.cpp mouse_mixer.cpp -pthread -o tests/mixer-test-sanitized
           ./tests/mixer-test-sanitized
+          ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/replay_test.cpp usb_capture.cpp -pthread -ljsoncpp -o tests/replay-test-sanitized
+          ./tests/replay-test-sanitized
+          ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/ep0_lifecycle_test.cpp proxy.cpp device-libusb.cpp host-raw-gadget.cpp misc.cpp mouse_mixer.cpp usb_capture.cpp -Wl,--wrap=ioctl,--wrap=libusb_set_configuration,--wrap=libusb_claim_interface,--wrap=libusb_release_interface -lusb-1.0 -ljsoncpp -pthread -o tests/ep0-lifecycle-sanitized
+          timeout 15s ./tests/ep0-lifecycle-sanitized
+          ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/device_discovery_test.cpp device-libusb.cpp -lusb-1.0 -pthread -o tests/device-discovery-sanitized
+          timeout 15s ./tests/device-discovery-sanitized
+      - name: Repeat UDP scheduler and writer-fault scenarios under sanitizers
+        if: matrix.compiler == 'Clang' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          exec > >(tee udp-stress.log) 2>&1
+          clang++ -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/udp_test.cpp udp_server.cpp mouse_mixer.cpp usb_capture.cpp -pthread -ljsoncpp -o tests/udp-test-sanitized
+          for attempt in {1..5}; do
+            echo "UDP simulation run $attempt"
+            timeout 45s ./tests/udp-test-sanitized
+          done
       - name: Keep build and transaction test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: proxy-${{ matrix.compiler }}-diagnostics
-          path: test-output.log
+          name: proxy-${{ matrix.runner }}-${{ matrix.compiler }}-diagnostics
+          path: |
+            build-output.log
+            test-output.log
+            sanitizer-output.log
+            udp-stress.log
           if-no-files-found: warn
+
+  required:
+    name: USB proxy CI
+    if: always()
+    needs: [linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every validation job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"

@@ -460,6 +460,19 @@ void terminate_eps(int fd, int config, int interface, int altsetting) {
 
 void ep0_loop(int fd) {
 	bool set_configuration_done_once = false;
+	const auto stop_configuration = [&] {
+		if (!set_configuration_done_once) return;
+		const int active = host_device_desc.current_config;
+		auto& config = host_device_desc.configs[active];
+		for (int i = 0; i < config.config.bNumInterfaces; ++i) {
+			auto& iface = config.interfaces[i];
+			const int alt = iface.current_altsetting;
+			terminate_eps(fd, active, i, alt);
+			release_interface(iface.altsettings[alt].interface.bInterfaceNumber);
+			iface.current_altsetting = 0;
+		}
+		set_configuration_done_once = false;
+	};
 
 	printf("Start for EP0, thread id(%d)\n", gettid());
 
@@ -472,12 +485,9 @@ void ep0_loop(int fd) {
 		event.inner.length = sizeof(event.ctrl);
 
 		usb_raw_event_fetch(fd, (struct usb_raw_event *)&event);
+		if (event.inner.length == UINT32_MAX)
+			continue; // EINTR. Shutdown still needs to join all configured endpoints.
 		log_event((struct usb_raw_event *)&event);
-
-		if (event.inner.length == 4294967295) {
-			printf("End for EP0, thread id(%d)\n", gettid());
-			return;
-		}
 
 		// Normally, we would only need to check for USB_RAW_EVENT_RESET to handle a reset event.
 		// However, dwc2 is buggy and it reports a disconnect event instead of a reset.
@@ -492,20 +502,10 @@ void ep0_loop(int fd) {
 				please_stop_eps = true;
 			reset_device();
 			if (set_configuration_done_once) {
-				struct raw_gadget_config *config = &host_device_desc.configs[host_device_desc.current_config];
 				printf("Stopping endpoint threads\n");
-				for (int i = 0; i < config->config.bNumInterfaces; i++) {
-					struct raw_gadget_interface *iface = &config->interfaces[i];
-					int interface_num = iface->altsettings[iface->current_altsetting]
-						.interface.bInterfaceNumber;
-					terminate_eps(fd, host_device_desc.current_config, i,
-							iface->current_altsetting);
-					release_interface(interface_num);
-					iface->current_altsetting = 0;
-				}
+				stop_configuration();
 				printf("Endpoint threads stopped\n");
 				host_device_desc.current_config = 0;
-				set_configuration_done_once = false;
 			}
 			continue;
 		}
@@ -602,14 +602,7 @@ void ep0_loop(int fd) {
 
 				if (set_configuration_done_once) { // Need to stop all threads for eps and cleanup
 					printf("Changing configuration\n");
-					for (int i = 0; i < config->config.bNumInterfaces; i++) {
-						struct raw_gadget_interface *iface = &config->interfaces[i];
-						int interface_num = iface->altsettings[iface->current_altsetting]
-							.interface.bInterfaceNumber;
-						terminate_eps(fd, host_device_desc.current_config, i,
-								iface->current_altsetting);
-						release_interface(interface_num);
-					}
+					stop_configuration();
 				}
 
 				usb_raw_configure(fd);
@@ -776,16 +769,6 @@ void ep0_loop(int fd) {
 		delete[] control_data;
 	}
 
-	struct raw_gadget_config *config = &host_device_desc.configs[host_device_desc.current_config];
-
-	for (int i = 0; i < config->config.bNumInterfaces; i++) {
-		struct raw_gadget_interface *iface = &config->interfaces[i];
-		int interface_num = iface->altsettings[iface->current_altsetting]
-			.interface.bInterfaceNumber;
-		terminate_eps(fd, host_device_desc.current_config, i,
-				iface->current_altsetting);
-		release_interface(interface_num);
-	}
-
+	stop_configuration();
 	printf("End for EP0, thread id(%d)\n", gettid());
 }

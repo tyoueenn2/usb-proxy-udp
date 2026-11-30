@@ -49,14 +49,23 @@ uint64_t random_epoch() {
 }
 
 bool UdpServer::start() {
-    if(running)return true;const char* peer=std::getenv("USB_PROXY_PEER");in_addr allowed{};
-    if(peer&&inet_pton(AF_INET,peer,&allowed)!=1){fprintf(stderr,"Invalid USB_PROXY_PEER\n");return false;}
-    sockfd=socket(AF_INET,SOCK_DGRAM,0);if(sockfd<0){perror("socket");return false;}
-    int size=65536;setsockopt(sockfd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
+    if(running)return true;
+    stop();
+    std::optional<uint32_t> allowed_ip;
+    if(const char* peer=std::getenv("USB_PROXY_PEER")) {
+        in_addr allowed{};
+        if(inet_pton(AF_INET,peer,&allowed)!=1){fprintf(stderr,"Invalid USB_PROXY_PEER\n");return false;}
+        allowed_ip=allowed.s_addr;
+    }
     sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(port);
     const char* bind_ip=std::getenv("USB_PROXY_BIND");
-    if(inet_pton(AF_INET,bind_ip?bind_ip:"0.0.0.0",&address.sin_addr)!=1||
-       bind(sockfd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {
+    if(inet_pton(AF_INET,bind_ip?bind_ip:"0.0.0.0",&address.sin_addr)!=1) {
+        fprintf(stderr,"Invalid USB_PROXY_BIND\n");
+        return false;
+    }
+    sockfd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);if(sockfd<0){perror("socket");return false;}
+    int size=65536;setsockopt(sockfd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
+    if(bind(sockfd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {
         perror("UDP bind");close(sockfd);sockfd=-1;return false;
     }
     auto wake=std::make_shared<SchedulerEvent>();
@@ -67,7 +76,7 @@ bool UdpServer::start() {
     wake_=std::move(wake);
     running=true;
     try {
-        server_thread=std::thread([this,timer=std::move(timer)]{server_loop(*timer);});
+        server_thread=std::thread([this,timer=std::move(timer),allowed_ip]{server_loop(*timer,allowed_ip);});
     } catch(...) {
         stop();
         throw;
@@ -83,7 +92,7 @@ void UdpServer::stop(){
 }
 void UdpServer::join(){if(server_thread.joinable())server_thread.join();}
 
-void UdpServer::server_loop(SchedulerTimer& timer) {
+void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allowed_ip) {
     auto wake=wake_;
     auto mixer_subscription=subscribe_mouse_scheduler([wake]{wake->signal();});
     uint64_t click_retry=0;
@@ -98,8 +107,6 @@ void UdpServer::server_loop(SchedulerTimer& timer) {
     bool release_pending=false,release_inflight=false;Key release_key{};
     proxy_telemetry::Subscription subscription;proxy_telemetry::Snapshot previous_telemetry;
     sockaddr_in subscriber{};uint64_t last_telemetry=0,last_steering_token=0;
-    in_addr allowed{};const char* peer_filter=std::getenv("USB_PROXY_PEER");
-    if(peer_filter&&inet_pton(AF_INET,peer_filter,&allowed)!=1)return;
 
     auto same_peer=[](const sockaddr_in& a,const sockaddr_in& b){return a.sin_addr.s_addr==b.sin_addr.s_addr&&a.sin_port==b.sin_port;};
     auto depth=[&](){return uint16_t(std::min<size_t>(65535,work.size()+(release_pending?1:0)));};
@@ -318,7 +325,8 @@ void UdpServer::server_loop(SchedulerTimer& timer) {
         }
         uint8_t data[1024];sockaddr_in from{};socklen_t length=sizeof(from);
         int n=recvfrom(sockfd,data,sizeof(data),MSG_TRUNC|MSG_DONTWAIT,reinterpret_cast<sockaddr*>(&from),&length);
-        if(n<=0||n>int(sizeof(data)))continue;if(peer_filter&&from.sin_addr.s_addr!=allowed.s_addr)continue;
+        if(n<=0||n>int(sizeof(data)))continue;
+        if(allowed_ip&&from.sin_addr.s_addr!=*allowed_ip)continue;
         auto reply=[&](const std::string& reply_text){send_packet(from,reply_text.data(),reply_text.size());};
 
         uint64_t history_session=0,history_token=0;
@@ -566,4 +574,5 @@ void UdpServer::server_loop(SchedulerTimer& timer) {
     mover.stop(move_protocol::Status::Cancelled,now_ns());sync_move();
     cancel_work();persistent_buttons=scheduled_buttons=0;clear_synthetic_state();
     enqueue_report(MouseCommand{},0,0,REPORT_RELEASE_ALL,false);
+    running=false;
 }

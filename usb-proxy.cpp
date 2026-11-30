@@ -4,10 +4,13 @@
 #include "misc.h"
 #include "udp_server.h"
 #include "usb_capture.h"
+#include <cerrno>
+#include <cstdlib>
 
 int verbose_level = 0;
-bool please_stop_ep0 = false;
+std::atomic<bool> please_stop_ep0{false};
 std::atomic<bool> please_stop_eps{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
 bool injection_enabled = false;
 int debug_level = 0; // 0=off, 1=basic, 2=detailed, 3=full hex dumps
@@ -42,24 +45,19 @@ void usage() {
 }
 
 void handle_signal(int signum) {
-	switch (signum) {
-	case SIGTERM:
-	case SIGINT:
-		static bool signal_received = false;
-		if (signal_received) {
-			printf("Signal received again, force exiting\n");
-			exit(1);
-		}
-		if (signum == SIGTERM)
-			printf("Received SIGTERM, stopping...\n");
-		else
-			printf("Received SIGINT, stopping...\n");
+	if (signum != SIGTERM && signum != SIGINT) return;
+	if (please_stop_ep0.exchange(true, std::memory_order_relaxed)) _exit(1);
+	please_stop_eps.store(true, std::memory_order_relaxed);
+}
 
-		signal_received = true;
-		please_stop_ep0 = true;
-		please_stop_eps = true;
-		break;
-	}
+static bool parse_number(const char* text, int base, unsigned long limit, int& result) {
+	char* end = nullptr;
+	errno = 0;
+	const auto value = std::strtoul(text, &end, base);
+	if (errno || end == text || *end || std::strchr(text, '-') || value > limit)
+		return false;
+	result = int(value);
+	return true;
 }
 
 int setup_host_usb_desc() {
@@ -217,10 +215,16 @@ int main(int argc, char **argv)
 			driver = optarg;
 			break;
 		case 5:
-			vendor_id = std::stoul(optarg, nullptr, 16);
+			if (!parse_number(optarg, 16, 0xffff, vendor_id)) {
+				fprintf(stderr, "Invalid --vendor_id: expected a 16-bit hexadecimal value\n");
+				return 1;
+			}
 			break;
 		case 6:
-			product_id = std::stoul(optarg, nullptr, 16);
+			if (!parse_number(optarg, 16, 0xffff, product_id)) {
+				fprintf(stderr, "Invalid --product_id: expected a 16-bit hexadecimal value\n");
+				return 1;
+			}
 			break;
 		case 7:
 			injection_enabled = true;
@@ -232,9 +236,8 @@ int main(int argc, char **argv)
 			customized_config_enabled = true;
 			break;
 		case 10:
-			debug_level = std::stoi(optarg);
-			if (debug_level < 0 || debug_level > 3) {
-				printf("Invalid debug level, must be 0-3\n");
+			if (!parse_number(optarg, 10, 3, debug_level)) {
+				fprintf(stderr, "Invalid --debug_level: expected 0-3\n");
 				return 1;
 			}
 			break;
@@ -309,8 +312,14 @@ int main(int argc, char **argv)
 		}
 	}
 
-	while (connect_device(vendor_id, product_id)) {
-		sleep(1);
+	while (!please_stop_ep0 && connect_device(vendor_id, product_id)) {
+		disconnect_device();
+		if (!please_stop_ep0) sleep(1);
+	}
+	if (please_stop_ep0) {
+		disconnect_device();
+		capture_close();
+		return 0;
 	}
 	printf("Device opened successfully\n");
 
@@ -327,9 +336,8 @@ int main(int argc, char **argv)
 	usb_raw_run(fd);
 
 	UdpServer udp_server(12345);
-	if (injection_enabled && !udp_server.start()) {close(fd);return 1;}
-
-	ep0_loop(fd);
+	const bool started = !injection_enabled || udp_server.start();
+	if (started) ep0_loop(fd);
 
 	udp_server.stop();
 	udp_server.join();
@@ -351,15 +359,7 @@ int main(int argc, char **argv)
 		delete[] host_device_desc.configs[i].interfaces;
 	}
 	delete[] host_device_desc.configs;
-	delete[] device_config_desc;
-
-	if (context && callback_handle != -1) {
-		libusb_hotplug_deregister_callback(context, callback_handle);
-	}
-	if (hotplug_monitor_thread &&
-		pthread_join(hotplug_monitor_thread, NULL)) {
-		fprintf(stderr, "Error join hotplug_monitor_thread\n");
-	}
-
-	return 0;
+	disconnect_device();
+	capture_close();
+	return started ? 0 : 1;
 }

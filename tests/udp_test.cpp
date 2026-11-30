@@ -411,7 +411,44 @@ void subscribed_physical_history() {
     close(other);
 }
 
+void restart_listener() {
+    Fixture f;
+    const auto epoch = [&] {
+        const auto request = move_protocol::query(100, 200);
+        f.send_bytes(request.data(), request.size());
+        std::array<uint8_t, 1024> packet{};
+        move_protocol::Capabilities reply;
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            const int n = recv(f.fd, packet.data(), packet.size(), 0);
+            if (n > 0 && move_protocol::parse_capabilities(packet.data(), size_t(n), reply)) {
+                assert(reply.session == 100 && reply.token == 200 && reply.epoch && reply.ready);
+                return reply.epoch;
+            }
+        }
+        assert(false && "No capabilities reply from the UDP listener");
+        return uint64_t{0};
+    };
+    const auto before = epoch();
+    UdpServer conflict(19345);
+    assert(!conflict.start());
+    assert(epoch() == before);
+    f.server.stop();
+
+    setenv("USB_PROXY_BIND", "not-an-ip", 1);
+    assert(!f.server.start());
+    setenv("USB_PROXY_BIND", "127.0.0.1", 1);
+    setenv("USB_PROXY_PEER", "not-an-ip", 1);
+    assert(!f.server.start());
+    setenv("USB_PROXY_PEER", "127.0.0.1", 1);
+    assert(f.server.start());
+    unsetenv("USB_PROXY_PEER");
+    assert(epoch() != before);
+    f.upx(0, 0, 1);
+    f.wait_synthetic(1);
+}
+
 int main() {
+    restart_listener();
     move_transaction_udp();
     subscribed_physical_history();
     no_endpoint_statuses();

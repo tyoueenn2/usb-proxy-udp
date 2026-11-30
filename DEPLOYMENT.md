@@ -135,3 +135,25 @@ Actual latency depends on Ethernet, OS scheduling, USB polling, and the Pi contr
 | Large movement or wheel commands fail | Check the native report ranges, declared axes, and available queue capacity. |
 
 Use `--debug_level=3` to print outgoing report bytes during USB troubleshooting. Return to `--debug_level=0` for latency measurements.
+
+## Continuous integration
+
+`USB proxy CI` requires the Linux x86-64 GCC/Clang and Linux ARM64 GCC jobs to
+pass. Tests exercise loopback UDP with the real scheduler and mixer, simulated USB
+writer failures, listener bind conflicts and restart, process shutdown during
+USB enumeration retries, and capture/replay file handling. The weekly schedule
+and manual runs repeat the UDP writer scenarios under ASan and UBSan. Actions
+retains build, test and sanitizer output.
+
+The EP0 lifecycle test substitutes kernel gadget and libusb calls while running
+the actual endpoint threads. It verifies that a USB configuration switch releases
+the active interfaces and that an interrupted event fetch joins and disables the
+remaining endpoints.
+The discovery test presents two matching devices and verifies that the proxy
+frees any partially read descriptors before opening the usable device.
+
+On the Raspberry Pi 4, verify that the actual mouse enumerates, unplugging that
+mouse stops the proxy, and SIGTERM releases the gadget and exits while USB I/O is
+active. Test a fresh launch after connecting the mouse again. Also verify target
+PC enumeration, final button state, sustainable report rates, and capture/replay
+with the actual descriptors and kernel.

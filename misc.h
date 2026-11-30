@@ -16,7 +16,7 @@
 #include <jsoncpp/json/json.h>
 
 extern int verbose_level;
-extern bool please_stop_ep0;
+extern std::atomic<bool> please_stop_ep0;
 extern std::atomic<bool> please_stop_eps;
 
 extern bool injection_enabled;

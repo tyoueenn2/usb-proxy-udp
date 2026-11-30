@@ -14,5 +14,9 @@ tests/mixer-test
 .zig-cache/
 tests/udp-test
 tests/replay-test
+tests/ep0-lifecycle-test
+tests/device-discovery-test
+tests/upx-replay-test
+tests/*-sanitized
 usb-replay
 *.jsonl
