@@ -25,7 +25,7 @@ usb-replay: usb_replay.o host-raw-gadget.o udp_server.o mouse_mixer.o usb_captur
 %.o: %.cpp
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $<
 
-test:
+test: all
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/protocol_test.cpp -o tests/protocol-test
 	./tests/protocol-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/click_protocol_test.cpp -o tests/click-protocol-test
@@ -42,7 +42,7 @@ test:
 	./tests/udp-test
 	$(CXX) -std=c++17 -Wall -Wextra -I. tests/replay_test.cpp usb_capture.cpp -pthread -ljsoncpp -o tests/replay-test
 	./tests/replay-test
-	python3 -m unittest discover -s tests -p 'test_*.py'
+	python3 -m unittest discover -v -s tests -p 'test_*.py'
 
 -include $(wildcard *.d)
 

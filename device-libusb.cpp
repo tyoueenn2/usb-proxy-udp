@@ -1,126 +1,95 @@
 #include "device-libusb.h"
-
-libusb_device 			**devs;
+#include <memory>
 libusb_device_handle 		*dev_handle;
 libusb_context 			*context = NULL;
-libusb_hotplug_callback_handle	callback_handle = -1;
 
 struct libusb_device_descriptor		device_device_desc;
 struct libusb_config_descriptor		**device_config_desc;
 
+namespace {
 pthread_t hotplug_monitor_thread;
+pthread_t control_thread;
+bool monitoring = false;
+std::atomic<bool> monitor_stop{false};
+libusb_hotplug_callback_handle callback_handle = -1;
 
-int hotplug_callback(struct libusb_context *ctx __attribute__((unused)),
-			struct libusb_device *dev __attribute__((unused)),
-			libusb_hotplug_event envet __attribute__((unused)),
-			void *user_data __attribute__((unused))) {
-	printf("Hotplug event: device disconnected, stopping proxy...\n");
-	kill(0, SIGINT);
+int hotplug_callback(libusb_context*, libusb_device* device, libusb_hotplug_event, void*) {
+	if (device == libusb_get_device(dev_handle)) {
+		printf("Hotplug event: device disconnected, stopping proxy...\n");
+		pthread_kill(control_thread, SIGINT);
+	}
 	return 0;
 }
 
-void *hotplug_monitor(void *arg __attribute__((unused))) {
-	printf("Start hotplug_monitor thread, thread id(%d)\n", gettid());
-	while(true) {
-		usleep(100 * 1000);
-		libusb_handle_events_completed(NULL, NULL);
+void* hotplug_monitor(void*) {
+	while (!monitor_stop.load()) {
+		timeval timeout{0, 100000};
+		const int result = libusb_handle_events_timeout_completed(context, &timeout, nullptr);
+		if (result < 0 && result != LIBUSB_ERROR_INTERRUPTED) {
+			fprintf(stderr, "USB hotplug event processing failed: %s\n",
+			        libusb_strerror(static_cast<libusb_error>(result)));
+			pthread_kill(control_thread, SIGINT);
+			break;
+		}
 	}
+	return nullptr;
 }
-
-int get_descriptor(libusb_device *device) {
-	int result;
-	result = libusb_get_device_descriptor(device, &device_device_desc);
-	if (result != LIBUSB_SUCCESS) {
-		if (verbose_level) {
-			fprintf(stderr, "Error retrieving device descriptor: %s\n",
-					libusb_strerror((libusb_error)result));
-		}
-		return result;
-	}
-
-	device_config_desc = new struct libusb_config_descriptor *[device_device_desc.bNumConfigurations];
-	for (int i = 0; i < device_device_desc.bNumConfigurations; i++) {
-		result = libusb_get_config_descriptor(device, i, &device_config_desc[i]);
-		if (result != LIBUSB_SUCCESS) {
-			if (verbose_level) {
-				fprintf(stderr, "Error retrieving configuration(%d) descriptor: %s\n",
-						i, libusb_strerror((libusb_error)result));
-			}
-			return result;
-		}
-	}
-
-	return LIBUSB_SUCCESS;
 }
 
 int connect_device(int vendor_id, int product_id) {
-	int result;
-	result = libusb_init(&context);
+	int result = libusb_init(&context);
 	if (result < 0) {
-		fprintf(stderr, "Init error: %s\n", libusb_strerror((libusb_error)result));
-		return 1;
+		fprintf(stderr, "Init error: %s\n", libusb_strerror(static_cast<libusb_error>(result)));
+		return result;
 	}
 	libusb_set_debug(context, 3);
 
-	libusb_device **list = NULL;
-	libusb_device *found = NULL;
+	libusb_device** devices = nullptr;
+	const auto count = libusb_get_device_list(context, &devices);
+	if (count < 0) {
+		fprintf(stderr, "Error retrieving device list: %s\n",
+		        libusb_strerror(static_cast<libusb_error>(count)));
+		return int(count);
+	}
+	const auto free_devices = [](libusb_device** list) { libusb_free_device_list(list, 1); };
+	const std::unique_ptr<libusb_device*, decltype(free_devices)> list(devices, free_devices);
+	if (verbose_level)
+		printf("%zd Devices in list\n", count);
 
-	int cnt = libusb_get_device_list(context, &list);
-	if (cnt < 0) {
-		if (verbose_level) {
-			fprintf(stderr, "Error retrieving device list: %s\n",
-					libusb_strerror((libusb_error)cnt));
-		}
-		return cnt;
+	libusb_device* found = nullptr;
+	for (ssize_t i = 0; i < count; ++i) {
+		auto* device = devices[i];
+		libusb_device_descriptor descriptor{};
+		if (libusb_get_device_descriptor(device, &descriptor) != LIBUSB_SUCCESS ||
+		    descriptor.bDeviceClass == LIBUSB_CLASS_HUB ||
+		    (vendor_id != -1 && vendor_id != descriptor.idVendor) ||
+		    (product_id != -1 && product_id != descriptor.idProduct))
+			continue;
+		found = device;
+		device_device_desc = descriptor;
+		break;
+	}
+	if (!found) {
+		if (verbose_level) printf("Target device not found\n");
+		return LIBUSB_ERROR_NO_DEVICE;
 	}
 
-	while (found == NULL) {
-		cnt = libusb_get_device_list(context, &devs);
-		if (cnt < 0) {
-			fprintf(stderr, "Get Device Error: %s\n",
-					libusb_strerror((libusb_error)cnt));
-			return 1;
+	device_config_desc = new libusb_config_descriptor*[device_device_desc.bNumConfigurations]{};
+	for (int i = 0; i < device_device_desc.bNumConfigurations; ++i) {
+		result = libusb_get_config_descriptor(found, i, &device_config_desc[i]);
+		if (result != LIBUSB_SUCCESS) {
+			fprintf(stderr, "Error retrieving configuration %d: %s\n", i,
+			        libusb_strerror(static_cast<libusb_error>(result)));
+			return result;
 		}
-		if (verbose_level)
-			printf("%d Devices in list\n", cnt);
-
-		for (int i = 0; i < cnt; i++) {
-			libusb_device *dvc = devs[i];
-			result = get_descriptor(dvc);
-			if (result != LIBUSB_SUCCESS)
-				continue;
-
-			if (device_device_desc.bDeviceClass == LIBUSB_CLASS_HUB)
-				continue;
-
-			if (vendor_id == -1 && product_id == -1) {
-				found = dvc;
-				break;
-			}
-			else if ((vendor_id == device_device_desc.idVendor || vendor_id == LIBUSB_HOTPLUG_MATCH_ANY) &&
-				(product_id == device_device_desc.idProduct || product_id == LIBUSB_HOTPLUG_MATCH_ANY)) {
-				found = dvc;
-				break;
-			}
-		}
-
-		if (verbose_level && vendor_id != -1 && product_id != -1)
-			printf("Target device not found\n");
-		libusb_free_device_list(devs, 1);
-		sleep(1);
 	}
-
 	result = libusb_open(found, &dev_handle);
 	if (result != LIBUSB_SUCCESS) {
-		if (verbose_level) {
+		if (verbose_level)
 			fprintf(stderr, "Error opening device handle: %s\n",
-					libusb_strerror((libusb_error)result));
-		}
-		dev_handle = NULL;
-		libusb_free_device_list(list, 1);
+			        libusb_strerror(static_cast<libusb_error>(result)));
 		return result;
 	}
-
 	result = libusb_set_auto_detach_kernel_driver(dev_handle, 0);
 	if (result != LIBUSB_SUCCESS) {
 		fprintf(stderr, "libusb_set_auto_detach_kernel_driver() failed: %s\n",
@@ -161,22 +130,50 @@ int connect_device(int vendor_id, int product_id) {
 		return result;
 	}
 
-	if (callback_handle == -1) {
-		result = libusb_hotplug_register_callback(context,
-			(libusb_hotplug_event) (LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT),
-			(libusb_hotplug_flag) 0, vendor_id, product_id,
-			LIBUSB_HOTPLUG_MATCH_ANY, hotplug_callback, NULL, &callback_handle);
 
-		if (result != LIBUSB_SUCCESS) {
-			fprintf(stderr, "Error registering callback\n");
-			libusb_exit(context);
-			return result;
-		}
-		pthread_create(&hotplug_monitor_thread, 0,
-			hotplug_monitor, nullptr);
+	result = libusb_hotplug_register_callback(context, LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT,
+		0, device_device_desc.idVendor, device_device_desc.idProduct,
+		LIBUSB_HOTPLUG_MATCH_ANY, hotplug_callback, nullptr, &callback_handle);
+	if (result != LIBUSB_SUCCESS) {
+		fprintf(stderr, "Error registering USB hotplug callback: %s\n",
+		        libusb_strerror(static_cast<libusb_error>(result)));
+		return result;
 	}
-
+	control_thread = pthread_self();
+	monitor_stop = false;
+	result = pthread_create(&hotplug_monitor_thread, nullptr, hotplug_monitor, nullptr);
+	if (result != 0) {
+		fprintf(stderr, "Error starting USB hotplug monitor: %s\n", strerror(result));
+		return result;
+	}
+	monitoring = true;
 	return 0;
+}
+
+void disconnect_device() {
+	if (monitoring) {
+		monitor_stop = true;
+		pthread_join(hotplug_monitor_thread, nullptr);
+		monitoring = false;
+	}
+	if (callback_handle != -1) {
+		libusb_hotplug_deregister_callback(context, callback_handle);
+		callback_handle = -1;
+	}
+	if (dev_handle) {
+		libusb_close(dev_handle);
+		dev_handle = nullptr;
+	}
+	if (device_config_desc) {
+		for (int i = 0; i < device_device_desc.bNumConfigurations; ++i)
+			if (device_config_desc[i]) libusb_free_config_descriptor(device_config_desc[i]);
+		delete[] device_config_desc;
+		device_config_desc = nullptr;
+	}
+	if (context) {
+		libusb_exit(context);
+		context = nullptr;
+	}
 }
 
 void reset_device() {

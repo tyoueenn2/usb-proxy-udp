@@ -36,6 +36,17 @@ int main() {
     bool rejected=false;try{ReplayProfile::load(bad.string());}catch(const std::runtime_error&){rejected=true;}assert(rejected);
     {std::ofstream out(bad);out<<"{\"kind\":\"format\",\"version\":1}\n";}
     rejected=false;try{ReplayProfile::load(bad.string());}catch(const std::runtime_error&){rejected=true;}assert(rejected);
+    assert(!capture_open(name.string()));
+    assert(ReplayProfile::load(name.string()).device == device);
+    auto missing = name; missing += ".missing";
+    auto link = name; link += ".link";
+    std::filesystem::create_symlink(missing, link);
+    const bool followed = capture_open(link.string());
+    capture_close();
+    const bool created_target = std::filesystem::exists(missing);
+    std::filesystem::remove(link);
+    std::filesystem::remove(missing);
+    assert(!followed && !created_target && "Capture must create a new file without following symlinks");
     std::filesystem::remove(name);std::filesystem::remove(bad);
     std::cout<<"USB capture/replay: roundtrip, partial descriptors, language IDs, stalls and malformed captures passed\n";
 }
