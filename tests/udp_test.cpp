@@ -420,13 +420,19 @@ void timed_flick_udp() {
     };
     auto wait = [&](uint64_t id, MoveStatus status, Stage stage) {
         move_protocol::Ack a;
+        move_protocol::Ack last;
         bool found = f.wait_until([&] {
             const auto n = recv(f.fd, data.data(), data.size(), 0);
-            return n > 0 && move_protocol::parse_ack(data.data(), size_t(n), a) &&
-                   a.session == session && a.command == id && a.status == status && a.stage == stage;
+            if (n <= 0 || !move_protocol::parse_ack(data.data(), size_t(n), a) ||
+                a.session != session || a.command != id)
+                return false;
+            last = a;
+            return a.status == status && a.stage == stage;
         });
         if (!found)
-            std::cerr << "Missing timed flick ACK for command " << id << ", status " << int(status) << '\n';
+            std::cerr << "Missing timed flick ACK for command " << id << ", expected "
+                      << move_protocol::status_name(status) << ", last "
+                      << (last.command ? move_protocol::status_name(last.status) : "none") << '\n';
         assert(found);
         return a;
     };
@@ -522,6 +528,9 @@ void timed_flick_udp() {
     const auto failed = wait(31, MoveStatus::WriterFailed, Stage::Done);
     assert((failed.flags & 3) == 3 && !(failed.flags & 4));
     f.wait_synthetic(0);
+    // The applied buttons may read zero while the failed transaction's reset is still pending.
+    f.release_all(session, 32);
+    f.wait_ack(session, 32, click_protocol::Status::Completed, true);
 
     const auto step_query = move_protocol::query(session, 2, move_protocol::Feature::pixel_steps);
     f.send_bytes(step_query.data(), step_query.size());
@@ -531,7 +540,7 @@ void timed_flick_udp() {
     }));
     assert(caps.ready && caps.flick() && caps.pixel_steps());
 
-    auto stepped = request(32, true);
+    auto stepped = request(33, true);
     stepped.dx = 17;
     stepped.dy = -8;
     stepped.step_fraction = 0x66666666; // Two fifths of the path per step.
@@ -539,7 +548,7 @@ void timed_flick_udp() {
     const auto at = f.written_size();
     send(stepped);
     send(stepped);
-    const auto stepped_done = wait(32, MoveStatus::Completed, Stage::Done);
+    const auto stepped_done = wait(33, MoveStatus::Completed, Stage::Done);
     assert(stepped_done.out_x == 17 && stepped_done.out_y == -8 && !stepped_done.residual_x &&
            !stepped_done.residual_y && stepped_done.flags == 6);
     const auto stepped_rows = f.since(at);
@@ -547,7 +556,7 @@ void timed_flick_udp() {
     assert(stepped_rows.size() == 6);
     for (unsigned i = 0; i < 3; ++i) {
         const auto& report = stepped_rows[i];
-        assert(report.command == 32 && report.kind == REPORT_TRANSACTION_OUT && !report.buttons);
+        assert(report.command == 33 && report.kind == REPORT_TRANSACTION_OUT && !report.buttons);
         assert(std::make_pair(report.x, report.y) == expected[i]);
         if (i)
             assert(report.at - stepped_rows[i - 1].at >= microseconds(3'000));
@@ -558,17 +567,17 @@ void timed_flick_udp() {
            stepped_rows[5].y == 8 && !stepped_rows[5].buttons);
     stepped.step_fraction += 1;
     send(stepped);
-    wait(32, MoveStatus::Invalid, Stage::Idle);
+    wait(33, MoveStatus::Invalid, Stage::Idle);
     assert(f.written_size() == at + stepped_rows.size());
 
-    auto fine = request(33, false);
+    auto fine = request(34, false);
     fine.dx = 70;
     fine.dy = 0;
     fine.duration_us = 0;
     fine.step_fraction = uint32_t((move_protocol::full_progress + 69) / 70);
     const auto fine_at = f.written_size();
     send(fine);
-    const auto fine_done = wait(33, MoveStatus::Completed, Stage::Done);
+    const auto fine_done = wait(34, MoveStatus::Completed, Stage::Done);
     assert(fine_done.residual_x == 70 && !fine_done.residual_y);
     const auto fine_rows = f.since(fine_at);
     assert(fine_rows.size() == 70);
@@ -580,14 +589,14 @@ void timed_flick_udp() {
     }
 
     // Sub-count steps round cumulatively. Only changed HID positions reach the writer.
-    auto subcount = request(34, false);
+    auto subcount = request(35, false);
     subcount.dx = 2;
     subcount.dy = 1;
     subcount.duration_us = 0;
     subcount.step_fraction = 0x20000000;
     const auto subcount_at = f.written_size();
     send(subcount);
-    const auto subcount_done = wait(34, MoveStatus::Completed, Stage::Done);
+    const auto subcount_done = wait(35, MoveStatus::Completed, Stage::Done);
     assert(subcount_done.residual_x == 2 && subcount_done.residual_y == 1);
     const auto subcount_rows = f.since(subcount_at);
     assert(subcount_rows.size() == 3);
