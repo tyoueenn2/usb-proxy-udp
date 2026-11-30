@@ -347,7 +347,7 @@ void move_transaction_udp() {
     auto q=query(0xdad,1);f.send_bytes(q.data(),q.size());std::array<uint8_t,1024> data{};Capabilities caps;
     bool ready=false;
     for(int i=0;i<20&&!ready;++i){int n=recv(f.fd,data.data(),data.size(),0);if(n>0)ready=parse_capabilities(data.data(),size_t(n),caps);}
-    assert(ready&&caps.ready&&!caps.flick&&caps.layout&&caps.epoch&&caps.max_segments==32);
+    assert(ready&&caps.ready&&!caps.flick()&&caps.layout&&caps.epoch&&caps.max_segments==32);
     auto wait=[&](uint64_t id,Stage stage,move_protocol::Status status){
         Ack answer;bool found=false;
         for(int i=0;i<150&&!found;++i){int n=recv(f.fd,data.data(),data.size(),0);Ack a;
@@ -388,7 +388,7 @@ void timed_flick_udp() {
     using MoveStatus = move_protocol::Status;
     using namespace std::chrono;
     const uint64_t session = 0xf11c;
-    const auto query = move_protocol::query(session, 1, true);
+    const auto query = move_protocol::query(session, 1, move_protocol::Feature::flick);
     f.send_bytes(query.data(), query.size());
     std::array<uint8_t, 256> data{};
     move_protocol::Capabilities caps;
@@ -396,7 +396,7 @@ void timed_flick_udp() {
         const auto n = recv(f.fd, data.data(), data.size(), 0);
         return n > 0 && move_protocol::parse_capabilities(data.data(), size_t(n), caps);
     }));
-    assert(caps.ready && caps.flick);
+    assert(caps.ready && caps.flick() && !caps.pixel_steps());
 
     auto request = [&](uint64_t id, bool click) {
         move_protocol::Request r;
@@ -522,6 +522,78 @@ void timed_flick_udp() {
     const auto failed = wait(31, MoveStatus::WriterFailed, Stage::Done);
     assert((failed.flags & 3) == 3 && !(failed.flags & 4));
     f.wait_synthetic(0);
+
+    const auto step_query = move_protocol::query(session, 2, move_protocol::Feature::pixel_steps);
+    f.send_bytes(step_query.data(), step_query.size());
+    assert(f.wait_until([&] {
+        const auto n = recv(f.fd, data.data(), data.size(), 0);
+        return n > 0 && move_protocol::parse_capabilities(data.data(), size_t(n), caps) && caps.token == 2;
+    }));
+    assert(caps.ready && caps.flick() && caps.pixel_steps());
+
+    auto stepped = request(32, true);
+    stepped.dx = 17;
+    stepped.dy = -8;
+    stepped.step_fraction = 0x66666666; // Two fifths of the path per step.
+    stepped.duration_us = 6'000;
+    const auto at = f.written_size();
+    send(stepped);
+    send(stepped);
+    const auto stepped_done = wait(32, MoveStatus::Completed, Stage::Done);
+    assert(stepped_done.out_x == 17 && stepped_done.out_y == -8 && !stepped_done.residual_x &&
+           !stepped_done.residual_y && stepped_done.flags == 6);
+    const auto stepped_rows = f.since(at);
+    const std::pair<int, int> expected[] = {{7, -3}, {7, -3}, {3, -2}};
+    assert(stepped_rows.size() == 6);
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto& report = stepped_rows[i];
+        assert(report.command == 32 && report.kind == REPORT_TRANSACTION_OUT && !report.buttons);
+        assert(std::make_pair(report.x, report.y) == expected[i]);
+        if (i)
+            assert(report.at - stepped_rows[i - 1].at >= microseconds(3'000));
+    }
+    assert(stepped_rows[3].kind == REPORT_TRANSACTION_PRESS && stepped_rows[3].buttons == 1);
+    assert(stepped_rows[4].kind == REPORT_TRANSACTION_RELEASE && !stepped_rows[4].buttons);
+    assert(stepped_rows[5].kind == REPORT_TRANSACTION_RETURN && stepped_rows[5].x == -17 &&
+           stepped_rows[5].y == 8 && !stepped_rows[5].buttons);
+    stepped.step_fraction += 1;
+    send(stepped);
+    wait(32, MoveStatus::Invalid, Stage::Idle);
+    assert(f.written_size() == at + stepped_rows.size());
+
+    auto fine = request(33, false);
+    fine.dx = 70;
+    fine.dy = 0;
+    fine.duration_us = 0;
+    fine.step_fraction = uint32_t((move_protocol::full_progress + 69) / 70);
+    const auto fine_at = f.written_size();
+    send(fine);
+    const auto fine_done = wait(33, MoveStatus::Completed, Stage::Done);
+    assert(fine_done.residual_x == 70 && !fine_done.residual_y);
+    const auto fine_rows = f.since(fine_at);
+    assert(fine_rows.size() == 70);
+    for (size_t i = 0; i < fine_rows.size(); ++i) {
+        const auto& row = fine_rows[i];
+        assert(row.kind == REPORT_TRANSACTION_OUT && row.x == 1 && !row.y && !row.buttons);
+        if (i)
+            assert(row.at - fine_rows[i - 1].at >= microseconds(caps.poll_us));
+    }
+
+    // Sub-count steps round cumulatively. Only changed HID positions reach the writer.
+    auto subcount = request(34, false);
+    subcount.dx = 2;
+    subcount.dy = 1;
+    subcount.duration_us = 0;
+    subcount.step_fraction = 0x20000000;
+    const auto subcount_at = f.written_size();
+    send(subcount);
+    const auto subcount_done = wait(34, MoveStatus::Completed, Stage::Done);
+    assert(subcount_done.residual_x == 2 && subcount_done.residual_y == 1);
+    const auto subcount_rows = f.since(subcount_at);
+    assert(subcount_rows.size() == 3);
+    assert(subcount_rows[0].x == 1 && subcount_rows[0].y == 0);
+    assert(subcount_rows[1].x == 0 && subcount_rows[1].y == 1);
+    assert(subcount_rows[2].x == 1 && subcount_rows[2].y == 0);
 }
 
 void subscribed_physical_history() {

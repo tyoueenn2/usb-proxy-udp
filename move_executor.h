@@ -8,7 +8,7 @@ class MoveExecutor {
     move_protocol::Request request_{};
     move_protocol::Ack ack_{};
     uint64_t due_ = 0, deadline_ = 0, activity_ = 0, retry_at_ = 0;
-    uint64_t started_ = 0;
+    uint64_t started_ = 0, step_interval_ = 0;
     int steps_ = 0, step_ = 0;
     bool pending_ = false, continued_ = false, cancelled_ = false;
     void stage(move_protocol::Stage value, uint64_t now) {
@@ -28,8 +28,20 @@ class MoveExecutor {
         due_ = now + uint64_t(request_.settle_us) * 1000;
     }
     uint64_t step_due() const {
+        if (request_.step_fraction)
+            return due_;
         // Send the first step immediately. Space the remainder across the movement interval.
         return started_ + uint64_t(request_.duration_us) * 1000 * step_ / std::max(1, steps_ - 1);
+    }
+    void advance_out(uint64_t now) {
+        if (!step_ && steps_ > 1)
+            started_ = now;
+        if (++step_ >= steps_) {
+            if (!cancelled_)
+                settle(now);
+        } else if (request_.step_fraction) {
+            due_ = now + step_interval_;
+        }
     }
 
   public:
@@ -79,6 +91,7 @@ class MoveExecutor {
         due_ = now;
         retry_at_ = 0;
         started_ = now;
+        step_interval_ = r.step_fraction ? r.step_interval_ns(e.poll_us) : 0;
         step_ = 0;
         steps_ = steps;
         activity_ = e.activity;
@@ -126,10 +139,7 @@ class MoveExecutor {
             return;
         pending_ = false;
         if (e.kind == REPORT_TRANSACTION_OUT) {
-            if (!step_ && steps_ > 1)
-                started_ = e.written_ns;
-            if (++step_ >= steps_ && !cancelled_)
-                settle(e.written_ns);
+            advance_out(e.written_ns);
         } else if (e.kind == REPORT_TRANSACTION_PRESS) {
             if (e.blocked) {
                 stop(Status::ButtonActive, e.written_ns);
@@ -189,8 +199,17 @@ class MoveExecutor {
             }
             if (now < step_due())
                 return false;
-            command.x = request_.dx * (step_ + 1) / steps_ - ack_.out_x;
-            command.y = request_.dy * (step_ + 1) / steps_ - ack_.out_y;
+            if (request_.step_fraction) {
+                command.x = request_.step_position(request_.dx, step_ + 1) - ack_.out_x;
+                command.y = request_.step_position(request_.dy, step_ + 1) - ack_.out_y;
+                if (!command.x && !command.y) {
+                    advance_out(now);
+                    return false;
+                }
+            } else {
+                command.x = request_.dx * (step_ + 1) / steps_ - ack_.out_x;
+                command.y = request_.dy * (step_ + 1) / steps_ - ack_.out_y;
+            }
             kind = REPORT_TRANSACTION_OUT;
             break;
         case Stage::Settle:

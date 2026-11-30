@@ -375,10 +375,10 @@ void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allow
         }
         if(n>=4&&!std::memcmp(data,"UPQ1",4)) {
             uint64_t session=0,token=0;
-            bool flick=false;
-            if(move_protocol::parse_query(data,size_t(n),session,token,flick)) {
+            move_protocol::Feature feature;
+            if(move_protocol::parse_query(data,size_t(n),session,token,feature)) {
                 auto e=endpoint_snapshot();move_protocol::Capabilities c;
-                c.ready=e.ready;c.flick=flick;c.buttons=e.supported;c.session=session;c.token=token;c.epoch=server_epoch;
+                c.ready=e.ready;c.feature=feature;c.buttons=e.supported;c.session=session;c.token=token;c.epoch=server_epoch;
                 c.generation=e.generation;c.layout=e.layout;c.poll_us=e.poll_us;
                 c.xmin=e.xmin;c.xmax=e.xmax;c.ymin=e.ymin;c.ymax=e.ymax;
                 auto packet=move_protocol::packet(c);send_packet(from,packet.data(),packet.size());
@@ -431,18 +431,32 @@ void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allow
             if((r.button?(e.physical&(1u<<(r.button-1))):e.physical)||persistent_buttons||scheduled_buttons||e.persistent||e.scheduled){reject(MS::ButtonActive);continue;}
             if(r.button&&(!(e.supported&(1u<<(r.button-1)))||r.press_us<e.poll_us)){reject(MS::Invalid);continue;}
             auto segments=[](int n,int minimum,int maximum)->uint64_t {
-                if(!n)return 0;int64_t span=n>0?maximum:-int64_t(minimum);
+                if(!n)return 0;
+                int64_t span=n>0?maximum:-int64_t(minimum);
                 return span>0?(uint64_t(n>0?n:-int64_t(n))+uint64_t(span)-1)/uint64_t(span):1000000;
             };
-            uint64_t out=std::max(segments(r.dx,e.xmin,e.xmax),segments(r.dy,e.ymin,e.ymax));
-            uint64_t back=r.stays_at_target()?0:std::max(segments(-r.dx,e.xmin,e.xmax),segments(-r.dy,e.ymin,e.ymax));
+            auto reports=[&](int x,int y){return std::max(segments(x,e.xmin,e.xmax),segments(y,e.ymin,e.ymax));};
+            const auto out=reports(r.dx,r.dy);
+            const auto back=r.stays_at_target()?0:reports(-r.dx,-r.dy);
             int steps=1;
-            if(r.duration_us&&out&&e.poll_us){
+            uint64_t outward_reports=out, pacing_us=r.duration_us;
+            if(r.step_fraction){
+                steps=int(r.pixel_steps());
+                outward_reports=0;
+                int previous_x=0,previous_y=0;
+                for(int step=1;step<=steps;++step){
+                    const int x=r.step_position(r.dx,step),y=r.step_position(r.dy,step);
+                    outward_reports+=reports(x-previous_x,y-previous_y);
+                    previous_x=x;previous_y=y;
+                }
+                pacing_us=out?((steps-1)*r.step_interval_ns(e.poll_us)+999)/1000:0;
+            }else if(r.duration_us&&out&&e.poll_us){
                 const auto counts=std::max(std::abs(r.dx),std::abs(r.dy));
                 const auto timed_steps=std::min({32u,uint32_t(counts),1+r.duration_us/e.poll_us});
                 steps=int(std::max(out,uint64_t(timed_steps)));
+                outward_reports=steps;
             }
-            uint64_t minimum=(out?std::max(out,uint64_t(steps)):0)*e.poll_us+uint64_t(r.duration_us)+back*e.poll_us;
+            uint64_t minimum=(outward_reports+back)*e.poll_us+pacing_us;
             if(!r.stays_at_target())minimum+=uint64_t(r.settle_us)+r.return_us+(r.button?2*e.poll_us+r.press_us:0);
             if(out>32||back>32||minimum>=r.budget_us){reject(MS::Range);continue;}
             remove_old_cache();

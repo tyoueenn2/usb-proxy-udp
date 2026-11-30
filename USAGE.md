@@ -349,26 +349,25 @@ looks stationary. Actual landing/return precision requires position/image feedba
 
 ### Capability negotiation
 
-Send 24 bytes `UPQ1 | version:u8=1 | timed_flick:u8 | reserved:2=0 | session:u64 | token:u64`.
+Send 24 bytes `UPQ1 | version:u8=1 | feature:u8 | reserved:2=0 | session:u64 | token:u64`.
 Both IDs must be nonzero. The 80-byte `UPI1` reply has version at 4, ready at 5,
-supported-button mask at 6, timed flick support at 7, echoed session/token at 8/16, server epoch at
+supported-button mask at 6, acknowledged feature at 7, echoed session/token at 8/16, server epoch at
 24, endpoint generation at 32, polling microseconds at 40, signed X min/max and Y
 min/max at 44/48/52/56, zero at 60, stable HID-layout fingerprint at 64, maximum
 segments per direction (32) at 72, and zero at 76. Multibyte fields use network
 byte order. This query does not acquire controller ownership.
 
-Set the query's timed flick field to 1 to request feature negotiation. The Proxy
-sets the corresponding reply field to 1 when it implements the extension below.
-Legacy queries and replies keep these fields zero. Legacy proxies ignore opt-in
-queries, so a controller can send a standard query with a separate token to
-detect legacy transaction support.
+Feature values are 0 for legacy transactions, 1 for timed flicks, and 2 for
+timed flicks with pixel steps. The Proxy echoes a supported feature in its
+reply. Older proxies ignore queries for features they lack. A controller can
+probe lower feature values using separate tokens to detect compatible support.
 
 ### UPM1 request
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 4 | ASCII `UPM1` |
-| 4 | 1 | Version 1 |
+| 4 | 1 | Version 1, or 2 with explicit pixel steps |
 | 5 | 1 | Operation: execute 1, continue 2, cancel 3, query 4 |
 | 6 | 1 | Flags: bit 0 requests midpoint wait, bit 1 selects a timed flick |
 | 7 | 1 | Button usage 1–8, or 0 for movement only |
@@ -385,6 +384,7 @@ detect legacy transaction support.
 | 64 | 4 | Midpoint wait limit, up to 2000000 microseconds |
 | 68 | 4 | Timed flick outward duration in microseconds, 0–200000 |
 | 72 | 8 | Timed flick latest admission time, nanoseconds on the Proxy monotonic clock |
+| 80 | 4 | Version 2 only. Nonzero outward stride as a fraction of the whole path, scaled by 4294967295 |
 
 Settle, press and return delay are each limited to one second. A click press must
 span at least one endpoint polling interval. Midpoint requests need a positive
@@ -403,6 +403,16 @@ are invalid with bit 1 set. A nonzero duration paces the outward path across up 
 paced step is due one duration after the first writer completion. Short paths
 that fit in one count use one report. A zero duration uses normal HID splitting.
 Writer backpressure can extend any path, bounded by the transaction budget.
+
+After negotiating feature 2, send an 84-byte request with version 2 and the
+timed flick flag to choose an explicit outward stride. The controller converts
+its requested pixel spacing into a fraction of the calibrated outward path.
+The Proxy advances by that fraction until the endpoint, rounding each
+cumulative position to HID counts and shortening the last step as needed.
+Up to 1024 logical steps are allowed. Each step waits for the preceding write
+and is paced at the greater of the endpoint poll interval or the movement
+duration divided by the number of gaps. Continue, cancel, query, and retry
+packets carry the same version and stride. Version 1 requests remain 80 bytes.
 
 Set the admission deadline from a matching UPT3 snapshot. Add the remaining
 capture freshness interval, measured from local telemetry receipt, to the Proxy
