@@ -13,6 +13,12 @@ bool monitoring = false;
 std::atomic<bool> monitor_stop{false};
 libusb_hotplug_callback_handle callback_handle = -1;
 
+void free_configurations(libusb_config_descriptor** configs, int count) {
+	for (int i = 0; i < count; ++i)
+		if (configs[i]) libusb_free_config_descriptor(configs[i]);
+	delete[] configs;
+}
+
 int hotplug_callback(libusb_context*, libusb_device* device, libusb_hotplug_event, void*) {
 	if (device == libusb_get_device(dev_handle)) {
 		printf("Hotplug event: device disconnected, stopping proxy...\n");
@@ -65,8 +71,28 @@ int connect_device(int vendor_id, int product_id) {
 		    (vendor_id != -1 && vendor_id != descriptor.idVendor) ||
 		    (product_id != -1 && product_id != descriptor.idProduct))
 			continue;
+
+		const int config_count = descriptor.bNumConfigurations;
+		const auto cleanup = [config_count](libusb_config_descriptor** configs) {
+			free_configurations(configs, config_count);
+		};
+		std::unique_ptr<libusb_config_descriptor*[], decltype(cleanup)> configs(
+			new libusb_config_descriptor*[config_count]{}, cleanup);
+		int index = 0;
+		for (; index < config_count; ++index) {
+			result = libusb_get_config_descriptor(device, index, &configs[index]);
+			if (result != LIBUSB_SUCCESS) {
+				fprintf(stderr, "Error retrieving configuration %d: %s\n", index,
+				        libusb_strerror(static_cast<libusb_error>(result)));
+				break;
+			}
+		}
+		if (index != config_count)
+			continue;
+
 		found = device;
 		device_device_desc = descriptor;
+		device_config_desc = configs.release();
 		break;
 	}
 	if (!found) {
@@ -74,15 +100,6 @@ int connect_device(int vendor_id, int product_id) {
 		return LIBUSB_ERROR_NO_DEVICE;
 	}
 
-	device_config_desc = new libusb_config_descriptor*[device_device_desc.bNumConfigurations]{};
-	for (int i = 0; i < device_device_desc.bNumConfigurations; ++i) {
-		result = libusb_get_config_descriptor(found, i, &device_config_desc[i]);
-		if (result != LIBUSB_SUCCESS) {
-			fprintf(stderr, "Error retrieving configuration %d: %s\n", i,
-			        libusb_strerror(static_cast<libusb_error>(result)));
-			return result;
-		}
-	}
 	result = libusb_open(found, &dev_handle);
 	if (result != LIBUSB_SUCCESS) {
 		if (verbose_level)
@@ -165,9 +182,7 @@ void disconnect_device() {
 		dev_handle = nullptr;
 	}
 	if (device_config_desc) {
-		for (int i = 0; i < device_device_desc.bNumConfigurations; ++i)
-			if (device_config_desc[i]) libusb_free_config_descriptor(device_config_desc[i]);
-		delete[] device_config_desc;
+		free_configurations(device_config_desc, device_device_desc.bNumConfigurations);
 		device_config_desc = nullptr;
 	}
 	if (context) {

@@ -39,7 +39,7 @@ jobs:
         run: |
           set -o pipefail
           make test CXX=${{ matrix.cxx }} 2>&1 | tee test-output.log
-      - name: HID parser, movement ledger and recording sanitizers
+      - name: HID, movement, recording and USB lifecycle sanitizers
         if: matrix.compiler == 'Clang'
         shell: bash
         env:
@@ -55,6 +55,8 @@ jobs:
           ./tests/replay-test-sanitized
           ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/ep0_lifecycle_test.cpp proxy.cpp device-libusb.cpp host-raw-gadget.cpp misc.cpp mouse_mixer.cpp usb_capture.cpp -Wl,--wrap=ioctl,--wrap=libusb_set_configuration,--wrap=libusb_claim_interface,--wrap=libusb_release_interface -lusb-1.0 -ljsoncpp -pthread -o tests/ep0-lifecycle-sanitized
           timeout 15s ./tests/ep0-lifecycle-sanitized
+          ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/device_discovery_test.cpp device-libusb.cpp -lusb-1.0 -pthread -o tests/device-discovery-sanitized
+          timeout 15s ./tests/device-discovery-sanitized
       - name: Repeat UDP scheduler and writer-fault scenarios under sanitizers
         if: matrix.compiler == 'Clang' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         shell: bash

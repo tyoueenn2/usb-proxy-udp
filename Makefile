@@ -25,7 +25,11 @@ usb-replay: usb_replay.o host-raw-gadget.o udp_server.o mouse_mixer.o usb_captur
 %.o: %.cpp
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $<
 
-test: all
+tests/device-discovery-test: tests/device_discovery_test.cpp device-libusb.o
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. $^ -lusb-1.0 -pthread -o $@
+
+test: all tests/device-discovery-test
+	timeout 15s ./tests/device-discovery-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/protocol_test.cpp -o tests/protocol-test
 	./tests/protocol-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/click_protocol_test.cpp -o tests/click-protocol-test
@@ -51,5 +55,5 @@ test: all
 clean:
 	-rm *.o
 	-rm usb-proxy
-	-rm -f usb-replay tests/replay-test tests/ep0-lifecycle-test
+	-rm -f usb-replay tests/replay-test tests/ep0-lifecycle-test tests/device-discovery-test
 	-rm -f *.d tests/protocol-test tests/click-protocol-test tests/telemetry-test tests/session-tracker-test tests/upx-replay-test tests/mixer-test tests/udp-test
