@@ -8,10 +8,28 @@ class MoveExecutor {
     move_protocol::Request request_{};
     move_protocol::Ack ack_{};
     uint64_t due_ = 0, deadline_ = 0, activity_ = 0, retry_at_ = 0;
+    uint64_t started_ = 0;
+    int steps_ = 0, step_ = 0;
     bool pending_ = false, continued_ = false, cancelled_ = false;
     void stage(move_protocol::Stage value, uint64_t now) {
         ack_.stage = value;
         ack_.written_ns = now;
+    }
+    void finish(uint64_t now) {
+        ack_.status = cancelled_ ? move_protocol::Status::Cancelled : move_protocol::Status::Completed;
+        stage(move_protocol::Stage::Done, now);
+    }
+    void settle(uint64_t now) {
+        if (request_.stays_at_target()) {
+            finish(now);
+            return;
+        }
+        stage(move_protocol::Stage::Settle, now);
+        due_ = now + uint64_t(request_.settle_us) * 1000;
+    }
+    uint64_t step_due() const {
+        // Send the first step immediately. Space the remainder across the movement interval.
+        return started_ + uint64_t(request_.duration_us) * 1000 * step_ / std::max(1, steps_ - 1);
     }
 
   public:
@@ -29,6 +47,8 @@ class MoveExecutor {
         if (cancelled_ && ack_.stage != Stage::Return)
             return now;
         switch (ack_.stage) {
+        case Stage::Out:
+            return std::min(deadline_, step_due());
         case Stage::Waiting:
             return std::min(deadline_, continued_ ? now : due_);
         case Stage::Settle:
@@ -44,7 +64,7 @@ class MoveExecutor {
     const move_protocol::Ack& ack() const {
         return ack_;
     }
-    void start(const move_protocol::Request& r, const EndpointSnapshot& e, uint64_t now) {
+    void start(const move_protocol::Request& r, const EndpointSnapshot& e, uint64_t now, int steps = 1) {
         request_ = r;
         ack_ = {};
         ack_.status = move_protocol::Status::Active;
@@ -58,6 +78,9 @@ class MoveExecutor {
         deadline_ = now + uint64_t(r.budget_us) * 1000;
         due_ = now;
         retry_at_ = 0;
+        started_ = now;
+        step_ = 0;
+        steps_ = steps;
         activity_ = e.activity;
     }
     void stop(move_protocol::Status reason, uint64_t now) {
@@ -103,8 +126,10 @@ class MoveExecutor {
             return;
         pending_ = false;
         if (e.kind == REPORT_TRANSACTION_OUT) {
-            stage(Stage::Settle, e.written_ns);
-            due_ = e.written_ns + uint64_t(request_.settle_us) * 1000;
+            if (!step_ && steps_ > 1)
+                started_ = e.written_ns;
+            if (++step_ >= steps_ && !cancelled_)
+                settle(e.written_ns);
         } else if (e.kind == REPORT_TRANSACTION_PRESS) {
             if (e.blocked) {
                 stop(Status::ButtonActive, e.written_ns);
@@ -118,8 +143,7 @@ class MoveExecutor {
             stage(Stage::Delay, e.written_ns);
             due_ = e.written_ns + uint64_t(request_.return_us) * 1000;
         } else {
-            ack_.status = cancelled_ ? Status::Cancelled : Status::Completed;
-            stage(Stage::Done, e.written_ns);
+            finish(e.written_ns);
         }
     }
     // True requests the server's existing final-release/reset obligation.
@@ -143,6 +167,10 @@ class MoveExecutor {
             return false;
         retry_at_ = 0;
         if (cancelled_ && ack_.stage != Stage::Return) {
+            if (request_.stays_at_target()) {
+                finish(now);
+                return false;
+            }
             if ((ack_.flags & 2) && !(ack_.flags & 4))
                 stage(Stage::Release, now);
             else {
@@ -156,18 +184,19 @@ class MoveExecutor {
         switch (ack_.stage) {
         case Stage::Out:
             if (!request_.dx && !request_.dy) {
-                stage(Stage::Settle, now);
-                due_ = now + uint64_t(request_.settle_us) * 1000;
+                settle(now);
                 return false;
             }
-            command.x = request_.dx;
-            command.y = request_.dy;
+            if (now < step_due())
+                return false;
+            command.x = request_.dx * (step_ + 1) / steps_ - ack_.out_x;
+            command.y = request_.dy * (step_ + 1) / steps_ - ack_.out_y;
             kind = REPORT_TRANSACTION_OUT;
             break;
         case Stage::Settle:
             if (now < due_)
                 return false;
-            if (request_.flags & 1) {
+            if (request_.flags & midpoint) {
                 stage(Stage::Waiting, now);
                 due_ = now + uint64_t(request_.wait_us) * 1000;
                 return false;
@@ -199,8 +228,7 @@ class MoveExecutor {
             if (now < due_)
                 return false;
             if (!ack_.residual_x && !ack_.residual_y) {
-                ack_.status = cancelled_ ? Status::Cancelled : Status::Completed;
-                stage(Stage::Done, now);
+                finish(now);
                 return false;
             }
             stage(Stage::Return, now);

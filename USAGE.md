@@ -349,13 +349,19 @@ looks stationary. Actual landing/return precision requires position/image feedba
 
 ### Capability negotiation
 
-Send 24 bytes: `UPQ1 | version:u8=1 | reserved:3=0 | session:u64 | token:u64`.
+Send 24 bytes `UPQ1 | version:u8=1 | timed_flick:u8 | reserved:2=0 | session:u64 | token:u64`.
 Both IDs must be nonzero. The 80-byte `UPI1` reply has version at 4, ready at 5,
-supported-button mask at 6, zero at 7, echoed session/token at 8/16, server epoch at
+supported-button mask at 6, timed flick support at 7, echoed session/token at 8/16, server epoch at
 24, endpoint generation at 32, polling microseconds at 40, signed X min/max and Y
 min/max at 44/48/52/56, zero at 60, stable HID-layout fingerprint at 64, maximum
 segments per direction (32) at 72, and zero at 76. Multibyte fields use network
 byte order. This query does not acquire controller ownership.
+
+Set the query's timed flick field to 1 to request feature negotiation. The Proxy
+sets the corresponding reply field to 1 when it implements the extension below.
+Legacy queries and replies keep these fields zero. Legacy proxies ignore opt-in
+queries, so a controller can send a standard query with a separate token to
+detect legacy transaction support.
 
 ### UPM1 request
 
@@ -364,7 +370,7 @@ byte order. This query does not acquire controller ownership.
 | 0 | 4 | ASCII `UPM1` |
 | 4 | 1 | Version 1 |
 | 5 | 1 | Operation: execute 1, continue 2, cancel 3, query 4 |
-| 6 | 1 | Flags: bit 0 requests midpoint wait; other bits zero |
+| 6 | 1 | Flags: bit 0 requests midpoint wait, bit 1 selects a timed flick |
 | 7 | 1 | Button usage 1–8, or 0 for movement only |
 | 8 | 8 | Nonzero client session |
 | 16 | 8 | Nonzero monotonically increasing command ID |
@@ -377,7 +383,8 @@ byte order. This query does not acquire controller ownership.
 | 56 | 4 | Delay after release before return, microseconds |
 | 60 | 4 | Whole execution budget, 1000–5000000 microseconds |
 | 64 | 4 | Midpoint wait limit, up to 2000000 microseconds |
-| 68 | 12 | Reserved, zero |
+| 68 | 4 | Timed flick outward duration in microseconds, 0–200000 |
+| 72 | 8 | Timed flick latest admission time, nanoseconds on the Proxy monotonic clock |
 
 Settle, press and return delay are each limited to one second. A click press must
 span at least one endpoint polling interval. Midpoint requests need a positive
@@ -385,6 +392,26 @@ wait limit. Continue/cancel/query must resend every immutable field of the origi
 request, changing only operation. Continue is effective only while waiting;
 repeated controls never initiate another click. An expired midpoint wait skips
 the click and attempts the return. The total budget still applies during waits.
+
+With bit 1 clear, bytes 68–79 remain zero and all legacy behavior applies. A timed
+flick with button 0 completes at the target and uses neither midpoint wait nor a
+return stage. Button 1 selects the same outward path followed by one left-button
+click and an inverse of the written outward counts. It supports the existing
+settle, midpoint verification, hold, and return delay stages. Other button usages
+are invalid with bit 1 set. A nonzero duration paces the outward path across up to
+32 integer HID steps. The first report is eligible immediately and the last
+paced step is due one duration after the first writer completion. Short paths
+that fit in one count use one report. A zero duration uses normal HID splitting.
+Writer backpressure can extend any path, bounded by the transaction budget.
+
+Set the admission deadline from a matching UPT3 snapshot. Add the remaining
+capture freshness interval, measured from local telemetry receipt, to the Proxy
+snapshot's `snapshot_ns`. A fresh Execute must arrive within 250 ms before that
+deadline and no later than the deadline. After admission, the execution budget
+applies. Exact retries and controls for an already admitted ID return the same
+cached state even after the freshness deadline. A timed Cancel that overtakes an
+Execute records a cancelled terminal result for the ID, preventing later
+execution after packet reordering.
 
 Admission requires an idle synthetic queue, no persistent holds, a released click
 button, matching endpoint/epoch, and adequate segment/time budgets. Other held
@@ -407,6 +434,8 @@ successful release (4). Session, command, epoch and endpoint generation occupy
 8/16/24/32. Six signed i32 fields at 40–60 contain outward X/Y, actual return X/Y,
 and residual X/Y. Return fields have the sign of the return movement; residual is
 outward plus return. Pi monotonic progress time is at 64. Bytes 72–95 are zero.
+A completed timed movement-only flick reports its full outward vector as
+residual, with zero return counts and no click flags.
 
 Stages are idle 0, outward 1, settle 2, midpoint wait 3, press 4, hold 5, release 6,
 return delay 7, return 8, and done 9. Statuses are accepted 1, active 2, completed 3,
@@ -417,11 +446,17 @@ can be retried unchanged. Terminal results are cached under the existing bounded
 session/cache retention rules.
 
 Normal Cancel skips an unstarted click, releases any synthetic press, and attempts
-a bounded return on the same endpoint. ReleaseAll, watchdog, physical interruption,
+a bounded return on the same endpoint for operations with a return stage. A timed
+movement-only flick stops at its written position. ReleaseAll, watchdog, physical interruption,
 writer failure, layout change and shutdown stop further transaction movement and
 leave the existing final-release obligation active. They may report a residual or
 uncertain return. Never treat writer completion as observed desktop position or
 replay displacement after an endpoint change.
+
+`make test` reports simulated UDP send-to-final-writer latency from the fake HID
+writer. The same test verifies zero landing and completed-return count error,
+stage ordering, duplicate delivery, delayed admission, reordered cancellation,
+overlap rejection, watchdog recovery, and cleanup after a failed release write.
 
 ### Live physical movement history
 

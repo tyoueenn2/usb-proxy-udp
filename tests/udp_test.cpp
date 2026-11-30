@@ -17,6 +17,7 @@ using click_protocol::Status;
 struct Written {
     uint8_t kind=0,buttons=0;int x=0,y=0;uint64_t session=0,command=0;uint32_t index=0;
     bool physical=false;
+    std::chrono::steady_clock::time_point at{};
 };
 struct Fixture {
     std::deque<usb_raw_transfer_io> queue;
@@ -75,7 +76,8 @@ struct Fixture {
             if(ok) {
                 std::lock_guard<std::mutex> lock(written_mutex);
                 written.push_back({io.mouse_report_kind,uint8_t(io.data[0]),int8_t(io.data[1]),int8_t(io.data[2]),
-                                   io.click_session,io.click_command,io.click_index,bool(io.mouse_physical)});
+                                   io.click_session,io.click_command,io.click_index,bool(io.mouse_physical),
+                                   std::chrono::steady_clock::now()});
                 if(io.mouse_physical)++physical_writes;
             }
             notify_mouse_report_written(0x81,io,ok);
@@ -345,7 +347,7 @@ void move_transaction_udp() {
     auto q=query(0xdad,1);f.send_bytes(q.data(),q.size());std::array<uint8_t,1024> data{};Capabilities caps;
     bool ready=false;
     for(int i=0;i<20&&!ready;++i){int n=recv(f.fd,data.data(),data.size(),0);if(n>0)ready=parse_capabilities(data.data(),size_t(n),caps);}
-    assert(ready&&caps.ready&&caps.layout&&caps.epoch&&caps.max_segments==32);
+    assert(ready&&caps.ready&&!caps.flick&&caps.layout&&caps.epoch&&caps.max_segments==32);
     auto wait=[&](uint64_t id,Stage stage,move_protocol::Status status){
         Ack answer;bool found=false;
         for(int i=0;i<150&&!found;++i){int n=recv(f.fd,data.data(),data.size(),0);Ack a;
@@ -377,6 +379,149 @@ void move_transaction_udp() {
     r.command=15;r.flags=1;send(r);wait(15,Stage::Waiting,move_protocol::Status::Active);
     f.physical(0,3,0);auto interrupted=wait(15,Stage::Done,move_protocol::Status::Interrupted);
     assert(!(interrupted.flags&2)&&interrupted.residual_x==5);
+}
+
+void timed_flick_udp() {
+    Fixture f;
+    using move_protocol::Operation;
+    using move_protocol::Stage;
+    using MoveStatus = move_protocol::Status;
+    using namespace std::chrono;
+    const uint64_t session = 0xf11c;
+    const auto query = move_protocol::query(session, 1, true);
+    f.send_bytes(query.data(), query.size());
+    std::array<uint8_t, 256> data{};
+    move_protocol::Capabilities caps;
+    assert(f.wait_until([&] {
+        const auto n = recv(f.fd, data.data(), data.size(), 0);
+        return n > 0 && move_protocol::parse_capabilities(data.data(), size_t(n), caps);
+    }));
+    assert(caps.ready && caps.flick);
+
+    auto request = [&](uint64_t id, bool click) {
+        move_protocol::Request r;
+        r.session = session;
+        r.command = id;
+        r.generation = caps.generation;
+        r.epoch = caps.epoch;
+        r.dx = 301;
+        r.dy = -257;
+        r.flags = move_protocol::timed_flick;
+        r.button = click ? 1 : 0;
+        r.duration_us = 12'000;
+        r.settle_us = 0;
+        r.press_us = 2'000;
+        r.expires_ns = endpoint_snapshot().snapshot_ns + 100'000'000;
+        return r;
+    };
+    auto send = [&](const move_protocol::Request& r) {
+        const auto bytes = move_protocol::packet(r);
+        f.send_bytes(bytes.data(), bytes.size());
+    };
+    auto wait = [&](uint64_t id, MoveStatus status, Stage stage) {
+        move_protocol::Ack a;
+        bool found = f.wait_until([&] {
+            const auto n = recv(f.fd, data.data(), data.size(), 0);
+            return n > 0 && move_protocol::parse_ack(data.data(), size_t(n), a) &&
+                   a.session == session && a.command == id && a.status == status && a.stage == stage;
+        });
+        if (!found)
+            std::cerr << "Missing timed flick ACK for command " << id << ", status " << int(status) << '\n';
+        assert(found);
+        return a;
+    };
+
+    std::array<std::vector<double>, 2> latency;
+    for (uint64_t id = 1; id <= 24; ++id) {
+        const bool click = id % 2 == 0;
+        const auto r = request(id, click);
+        const auto first_row = f.written_size();
+        const auto sent = steady_clock::now();
+        send(r);
+        send(r); // Duplicate before any completion is delivered.
+        const auto done = wait(id, MoveStatus::Completed, Stage::Done);
+        const auto rows = f.since(first_row);
+        assert(done.out_x == r.dx && done.out_y == r.dy && !(done.flags & 1));
+        assert(done.residual_x == (click ? 0 : r.dx) && done.residual_y == (click ? 0 : r.dy));
+        unsigned out = 0, presses = 0, releases = 0, returns = 0;
+        int x = 0, y = 0;
+        for (const auto& row : rows) {
+            assert(row.command == id);
+            if (row.kind == REPORT_TRANSACTION_OUT) {
+                assert(!presses && !releases && !returns && !row.buttons);
+                ++out;
+            } else if (row.kind == REPORT_TRANSACTION_PRESS) {
+                assert(click && x == r.dx && y == r.dy && row.buttons == 1 && !releases && !returns);
+                ++presses;
+            } else if (row.kind == REPORT_TRANSACTION_RELEASE) {
+                assert(presses == 1 && !returns && !row.buttons);
+                ++releases;
+            } else {
+                assert(row.kind == REPORT_TRANSACTION_RETURN && releases == 1 && !row.buttons);
+                ++returns;
+            }
+            x += row.x;
+            y += row.y;
+        }
+        assert(out > 1 && presses == unsigned(click) && releases == unsigned(click));
+        assert(x == done.residual_x && y == done.residual_y && bool(returns) == click);
+        assert(rows[out - 1].at - sent >= microseconds(r.duration_us));
+        latency[click].push_back(duration<double, std::milli>(rows.back().at - sent).count());
+        send(r); // Recover a completion that the client could have lost.
+        wait(id, MoveStatus::Completed, Stage::Done);
+        assert(f.written_size() == first_row + rows.size());
+    }
+    for (auto& samples : latency)
+        std::sort(samples.begin(), samples.end());
+    std::cout << "Simulated UDP send-to-final-writer ms, flick and click-return p50/max: "
+              << latency[0][5] << '/' << latency[0].back() << ", "
+              << latency[1][5] << '/' << latency[1].back() << "; zero count error\n";
+
+    auto delayed = request(25, true);
+    delayed.expires_ns = endpoint_snapshot().snapshot_ns - 1;
+    const auto before = f.written_size();
+    send(delayed);
+    wait(25, MoveStatus::Stale, Stage::Idle);
+    auto reordered = request(26, true);
+    reordered.operation = Operation::Cancel;
+    send(reordered);
+    wait(26, MoveStatus::Cancelled, Stage::Done);
+    reordered.operation = Operation::Execute;
+    send(reordered);
+    wait(26, MoveStatus::Cancelled, Stage::Done);
+    assert(f.written_size() == before);
+
+    auto interrupted = request(27, true);
+    interrupted.duration_us = 160'000;
+    send(interrupted);
+    assert(f.wait_until([&] { return f.written_size() > before; }));
+    auto overlapping = request(28, true);
+    send(overlapping);
+    wait(28, MoveStatus::Busy, Stage::Idle);
+    interrupted.operation = Operation::Cancel;
+    send(interrupted);
+    const auto cancelled = wait(27, MoveStatus::Cancelled, Stage::Done);
+    assert(cancelled.out_x > 0 && cancelled.out_x < interrupted.dx && !cancelled.residual_x &&
+           !cancelled.residual_y && !(cancelled.flags & 6));
+
+    auto lost = request(29, true);
+    lost.press_us = 900'000;
+    send(lost);
+    wait(29, MoveStatus::Active, Stage::Hold);
+    wait(29, MoveStatus::Cancelled, Stage::Done); // Controller lease expires without renewals.
+    f.wait_synthetic(0);
+    const auto recovered = request(30, false);
+    send(recovered);
+    wait(30, MoveStatus::Completed, Stage::Done);
+
+    auto broken = request(31, true);
+    broken.press_us = 80'000;
+    send(broken);
+    wait(31, MoveStatus::Active, Stage::Hold);
+    f.fail_next_synthetic = true;
+    const auto failed = wait(31, MoveStatus::WriterFailed, Stage::Done);
+    assert((failed.flags & 3) == 3 && !(failed.flags & 4));
+    f.wait_synthetic(0);
 }
 
 void subscribed_physical_history() {
@@ -450,6 +595,7 @@ void restart_listener() {
 int main() {
     restart_listener();
     move_transaction_udp();
+    timed_flick_udp();
     subscribed_physical_history();
     no_endpoint_statuses();
     delayed_upx_replay_tests();

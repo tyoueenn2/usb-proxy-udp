@@ -18,6 +18,7 @@ Controller PC ──UDP───────────┘
 - Ordered physical reports and button edges, with coalescing limited to compatible movement corrections.
 - Idempotent scheduled clicks timed on the Pi and completed through the USB writer.
 - Ordered move/click/return transactions with actual writer displacement accounting and bounded midpoint verification.
+- Paced outward movement for Receiver's offline Flick Aim and Silent Aim modes.
 - Bounded queues, bounded per-peer UPX1 replay protection, USB backpressure handling, and a 250 ms controller watchdog.
 - Enumeration capture and standalone HID mouse replay.
 - Physical-only direction and motion telemetry.
@@ -38,6 +39,7 @@ UDP listens on port **12345**.
 |---|---|
 | `UPX1` | Stable 16-byte movement packet with wheel, pan, and the complete persistent injected-button mask |
 | `UPC1` / `UPA1` | Versioned, idempotent click scheduling and acknowledgments with accepted and completed counts |
+| `UPQ1` / `UPI1`, `UPM1` / `UPR1` | Capability negotiation and ordered calibrated movement transactions |
 | `UPS3` / `UPT3` | Primary request/telemetry pair, including queue, writer, scheduler, and physical-only motion state |
 | `UPS2` / `UPT2` | Canonical compatibility telemetry format |
 | ASCII | Movement, buttons, clicks, release-all, and state commands, including a MAKCU-style subset |

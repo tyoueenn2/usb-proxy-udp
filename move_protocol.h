@@ -7,6 +7,8 @@
 // Mirrored in Receiver/include/receiver/move_protocol.hpp. Network byte order.
 namespace move_protocol {
 constexpr size_t request_size = 80, ack_size = 96, query_size = 24, capability_size = 80;
+constexpr uint8_t midpoint = 1, timed_flick = 2;
+constexpr uint32_t max_flick_us = 200000;
 enum class Operation : uint8_t { Execute = 1, Continue = 2, Cancel = 3, Query = 4 };
 enum class Status : uint8_t {
     Accepted = 1,
@@ -72,6 +74,10 @@ struct Request {
     uint64_t session = 0, command = 0, epoch = 0, generation = 0;
     int32_t dx = 0, dy = 0;
     uint32_t settle_us = 1000, press_us = 10000, return_us = 0, budget_us = 2000000, wait_us = 1000000;
+    uint32_t duration_us = 0;
+    uint64_t expires_ns = 0; // Latest admission time on the proxy's monotonic clock.
+    bool flick() const { return flags & timed_flick; }
+    bool stays_at_target() const { return flick() && !button; }
 };
 inline std::array<uint8_t, request_size> packet(const Request& r) {
     std::array<uint8_t, request_size> p{};
@@ -91,11 +97,13 @@ inline std::array<uint8_t, request_size> packet(const Request& r) {
     put32(p.data() + 56, r.return_us);
     put32(p.data() + 60, r.budget_us);
     put32(p.data() + 64, r.wait_us);
+    put32(p.data() + 68, r.duration_us);
+    put64(p.data() + 72, r.expires_ns);
     return p;
 }
 inline bool parse(const uint8_t* p, size_t n, Request& r) {
-    if (n != request_size || std::memcmp(p, "UPM1", 4) || p[4] != 1 || p[5] < 1 || p[5] > 4 || (p[6] & ~1u) ||
-        p[7] > 8 || !zero(p + 68, 12))
+    if (n != request_size || std::memcmp(p, "UPM1", 4) || p[4] != 1 || p[5] < 1 || p[5] > 4 ||
+        (p[6] & ~(midpoint | timed_flick)) || p[7] > 8)
         return false;
     r.operation = Operation(p[5]);
     r.flags = p[6];
@@ -111,10 +119,15 @@ inline bool parse(const uint8_t* p, size_t n, Request& r) {
     r.return_us = u32(p + 56);
     r.budget_us = u32(p + 60);
     r.wait_us = u32(p + 64);
+    r.duration_us = u32(p + 68);
+    r.expires_ns = u64(p + 72);
     return r.session && r.command && r.epoch && r.generation && r.dx >= -32767 && r.dx <= 32767 &&
            r.dy >= -32767 && r.dy <= 32767 && r.settle_us <= 1000000 && r.press_us <= 1000000 &&
            r.return_us <= 1000000 && r.budget_us >= 1000 && r.budget_us <= 5000000 && r.wait_us <= 2000000 &&
-           (!(r.flags & 1) || r.wait_us > 0);
+           (!(r.flags & midpoint) || r.wait_us > 0) &&
+           (r.flick() ? r.duration_us <= max_flick_us && r.expires_ns && r.button <= 1 &&
+                            (!r.stays_at_target() || !(r.flags & midpoint))
+                      : !r.duration_us && !r.expires_ns);
 }
 inline bool same(Request a, Request b) {
     a.operation = b.operation = Operation::Execute;
@@ -168,23 +181,25 @@ inline bool parse_ack(const uint8_t* p, size_t n, Ack& a) {
     return a.session && a.command && a.epoch;
 }
 struct Capabilities {
-    bool ready = false;
+    bool ready = false, flick = false;
     uint8_t buttons = 0;
     uint64_t session = 0, token = 0, epoch = 0, generation = 0, layout = 0;
     uint32_t poll_us = 0, max_segments = 32;
     int32_t xmin = 0, xmax = 0, ymin = 0, ymax = 0;
 };
-inline std::array<uint8_t, query_size> query(uint64_t session, uint64_t token) {
+inline std::array<uint8_t, query_size> query(uint64_t session, uint64_t token, bool flick = false) {
     std::array<uint8_t, query_size> p{};
     std::memcpy(p.data(), "UPQ1", 4);
     p[4] = 1;
+    p[5] = flick;
     put64(p.data() + 8, session);
     put64(p.data() + 16, token);
     return p;
 }
-inline bool parse_query(const uint8_t* p, size_t n, uint64_t& session, uint64_t& token) {
-    if (n != query_size || std::memcmp(p, "UPQ1", 4) || p[4] != 1 || !zero(p + 5, 3))
+inline bool parse_query(const uint8_t* p, size_t n, uint64_t& session, uint64_t& token, bool& flick) {
+    if (n != query_size || std::memcmp(p, "UPQ1", 4) || p[4] != 1 || p[5] > 1 || !zero(p + 6, 2))
         return false;
+    flick = p[5];
     session = u64(p + 8);
     token = u64(p + 16);
     return session && token;
@@ -195,6 +210,7 @@ inline std::array<uint8_t, capability_size> packet(const Capabilities& c) {
     p[4] = 1;
     p[5] = c.ready;
     p[6] = c.buttons;
+    p[7] = c.flick;
     put64(p.data() + 8, c.session);
     put64(p.data() + 16, c.token);
     put64(p.data() + 24, c.epoch);
@@ -209,11 +225,12 @@ inline std::array<uint8_t, capability_size> packet(const Capabilities& c) {
     return p;
 }
 inline bool parse_capabilities(const uint8_t* p, size_t n, Capabilities& c) {
-    if (n != capability_size || std::memcmp(p, "UPI1", 4) || p[4] != 1 || p[5] > 1 || p[7] ||
+    if (n != capability_size || std::memcmp(p, "UPI1", 4) || p[4] != 1 || p[5] > 1 || p[7] > 1 ||
         !zero(p + 60, 4) || !zero(p + 76, 4))
         return false;
     c.ready = p[5];
     c.buttons = p[6];
+    c.flick = p[7];
     c.session = u64(p + 8);
     c.token = u64(p + 16);
     c.epoch = u64(p + 24);
