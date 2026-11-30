@@ -145,6 +145,11 @@ USB enumeration retries, and capture/replay file handling. The weekly schedule
 and manual runs repeat the UDP writer scenarios under ASan and UBSan. Actions
 retains build, test and sanitizer output.
 
+The EP0 lifecycle test substitutes kernel gadget and libusb calls while running
+the actual endpoint threads. It verifies that a USB configuration switch releases
+the active interfaces and that an interrupted event fetch joins and disables the
+remaining endpoints.
+
 On the Raspberry Pi 4, verify that the actual mouse enumerates, unplugging that
 mouse stops the proxy, and SIGTERM releases the gadget and exits while USB I/O is
 active. Test a fresh launch after connecting the mouse again. Also verify target

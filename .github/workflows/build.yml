@@ -53,6 +53,8 @@ jobs:
           ./tests/mixer-test-sanitized
           ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/replay_test.cpp usb_capture.cpp -pthread -ljsoncpp -o tests/replay-test-sanitized
           ./tests/replay-test-sanitized
+          ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/ep0_lifecycle_test.cpp proxy.cpp device-libusb.cpp host-raw-gadget.cpp misc.cpp mouse_mixer.cpp usb_capture.cpp -Wl,--wrap=ioctl,--wrap=libusb_set_configuration,--wrap=libusb_claim_interface,--wrap=libusb_release_interface -lusb-1.0 -ljsoncpp -pthread -o tests/ep0-lifecycle-sanitized
+          timeout 15s ./tests/ep0-lifecycle-sanitized
       - name: Repeat UDP scheduler and writer-fault scenarios under sanitizers
         if: matrix.compiler == 'Clang' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         shell: bash

@@ -42,6 +42,8 @@ test: all
 	./tests/udp-test
 	$(CXX) -std=c++17 -Wall -Wextra -I. tests/replay_test.cpp usb_capture.cpp -pthread -ljsoncpp -o tests/replay-test
 	./tests/replay-test
+	$(CXX) -std=c++17 -Wall -Wextra -I. tests/ep0_lifecycle_test.cpp proxy.o device-libusb.o host-raw-gadget.o misc.o mouse_mixer.o usb_capture.o -Wl,--wrap=ioctl,--wrap=libusb_set_configuration,--wrap=libusb_claim_interface,--wrap=libusb_release_interface $(LDFLAG) -o tests/ep0-lifecycle-test
+	timeout 15s ./tests/ep0-lifecycle-test
 	python3 -m unittest discover -v -s tests -p 'test_*.py'
 
 -include $(wildcard *.d)
@@ -49,5 +51,5 @@ test: all
 clean:
 	-rm *.o
 	-rm usb-proxy
-	-rm -f usb-replay tests/replay-test
+	-rm -f usb-replay tests/replay-test tests/ep0-lifecycle-test
 	-rm -f *.d tests/protocol-test tests/click-protocol-test tests/telemetry-test tests/session-tracker-test tests/upx-replay-test tests/mixer-test tests/udp-test
