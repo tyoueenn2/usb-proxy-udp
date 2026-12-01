@@ -375,9 +375,10 @@ void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allow
         }
         if(n>=4&&!std::memcmp(data,"UPQ1",4)) {
             uint64_t session=0,token=0;
-            if(move_protocol::parse_query(data,size_t(n),session,token)) {
+            move_protocol::Feature feature;
+            if(move_protocol::parse_query(data,size_t(n),session,token,feature)) {
                 auto e=endpoint_snapshot();move_protocol::Capabilities c;
-                c.ready=e.ready;c.buttons=e.supported;c.session=session;c.token=token;c.epoch=server_epoch;
+                c.ready=e.ready;c.feature=feature;c.buttons=e.supported;c.session=session;c.token=token;c.epoch=server_epoch;
                 c.generation=e.generation;c.layout=e.layout;c.poll_us=e.poll_us;
                 c.xmin=e.xmin;c.xmax=e.xmax;c.ymin=e.ymin;c.ymax=e.ymax;
                 auto packet=move_protocol::packet(c);send_packet(from,packet.data(),packet.size());
@@ -403,25 +404,66 @@ void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allow
                 }
                 owner=from;owned=true;last=Clock::now();send_cached(*prior,prior->status);continue;
             }
-            if(r.operation!=MO::Execute||sessions.stale(r.session,r.command,now_ns())){reject(MS::Stale);continue;}
+            const auto admitted_at=now_ns();
+            const bool fence=r.flick()&&r.operation==MO::Cancel;
+            if((r.operation!=MO::Execute&&!fence)||sessions.stale(r.session,r.command,admitted_at)){
+                reject(MS::Stale);continue;
+            }
             auto e=endpoint_snapshot();
             if(!e.ready){reject(MS::NotReady);continue;}
             if(e.generation!=r.generation){reject(MS::EndpointChanged);continue;}
+            if(fence){
+                // Cancel may overtake the first Execute. Reserve its ID without touching the writer.
+                remove_old_cache();
+                if(cache.size()>=MAX_CACHE_RECORDS||!sessions.admit(r.session,admitted_at,false,session_protected)){
+                    reject(MS::QueueFull);continue;
+                }
+                CachedCommand c;c.key=key;c.peer=from;c.movement=true;c.terminal=true;c.move_request=r;
+                c.move_ack={MS::Cancelled,move_protocol::Stage::Done,0,r.session,r.command,r.epoch,r.generation,admitted_at};
+                cache.push_back(c);
+                sessions.accept(r.session,r.command,admitted_at);
+                send_cached(cache.back(),cache.back().status);continue;
+            }
+            if(r.flick()&&(r.expires_ns<admitted_at||r.expires_ns-admitted_at>250000000)){
+                reject(MS::Stale);continue;
+            }
             if(mover.active()||!work.empty()||release_pending||e.synthetic_pending||e.output_queue){reject(MS::Busy);continue;}
             if((r.button?(e.physical&(1u<<(r.button-1))):e.physical)||persistent_buttons||scheduled_buttons||e.persistent||e.scheduled){reject(MS::ButtonActive);continue;}
             if(r.button&&(!(e.supported&(1u<<(r.button-1)))||r.press_us<e.poll_us)){reject(MS::Invalid);continue;}
             auto segments=[](int n,int minimum,int maximum)->uint64_t {
-                if(!n)return 0;int64_t span=n>0?maximum:-int64_t(minimum);
+                if(!n)return 0;
+                int64_t span=n>0?maximum:-int64_t(minimum);
                 return span>0?(uint64_t(n>0?n:-int64_t(n))+uint64_t(span)-1)/uint64_t(span):1000000;
             };
-            uint64_t out=std::max(segments(r.dx,e.xmin,e.xmax),segments(r.dy,e.ymin,e.ymax));
-            uint64_t back=std::max(segments(-r.dx,e.xmin,e.xmax),segments(-r.dy,e.ymin,e.ymax));
-            uint64_t minimum=(out+back+(r.button?2:0))*e.poll_us+uint64_t(r.settle_us)+r.return_us+(r.button?r.press_us:0);
+            auto reports=[&](int x,int y){return std::max(segments(x,e.xmin,e.xmax),segments(y,e.ymin,e.ymax));};
+            const auto out=reports(r.dx,r.dy);
+            const auto back=r.stays_at_target()?0:reports(-r.dx,-r.dy);
+            int steps=1;
+            uint64_t outward_reports=out, pacing_us=r.duration_us;
+            if(r.step_fraction){
+                steps=int(r.pixel_steps());
+                outward_reports=0;
+                int previous_x=0,previous_y=0;
+                for(int step=1;step<=steps;++step){
+                    const int x=r.step_position(r.dx,step),y=r.step_position(r.dy,step);
+                    outward_reports+=reports(x-previous_x,y-previous_y);
+                    previous_x=x;previous_y=y;
+                }
+                pacing_us=out?((steps-1)*r.step_interval_ns(e.poll_us)+999)/1000:0;
+            }else if(r.duration_us&&out&&e.poll_us){
+                const auto counts=std::max(std::abs(r.dx),std::abs(r.dy));
+                const auto timed_steps=std::min({32u,uint32_t(counts),1+r.duration_us/e.poll_us});
+                steps=int(std::max(out,uint64_t(timed_steps)));
+                outward_reports=steps;
+            }
+            uint64_t minimum=(outward_reports+back)*e.poll_us+pacing_us;
+            if(!r.stays_at_target())minimum+=uint64_t(r.settle_us)+r.return_us+(r.button?2*e.poll_us+r.press_us:0);
             if(out>32||back>32||minimum>=r.budget_us){reject(MS::Range);continue;}
             remove_old_cache();
             if(cache.size()>=MAX_CACHE_RECORDS||!sessions.admit(r.session,now_ns(),false,session_protected)){reject(MS::QueueFull);continue;}
+            if(r.flick())clear_mouse_steering();
             CachedCommand c;c.key=key;c.peer=from;c.movement=true;c.move_request=r;
-            mover.start(r,e,now_ns());c.move_ack=mover.ack();cache.push_back(c);
+            mover.start(r,e,admitted_at,steps);c.move_ack=mover.ack();cache.push_back(c);
             sessions.accept(r.session,r.command,now_ns());owner=from;owned=true;last=Clock::now();tracked_generation=e.generation;
             send_cached(cache.back(),cache.back().status);continue;
         }

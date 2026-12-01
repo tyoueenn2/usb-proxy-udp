@@ -6,7 +6,13 @@
 
 // Mirrored in Receiver/include/receiver/move_protocol.hpp. Network byte order.
 namespace move_protocol {
-constexpr size_t request_size = 80, ack_size = 96, query_size = 24, capability_size = 80;
+constexpr size_t request_size = 80, step_request_size = 84, ack_size = 96, query_size = 24,
+                 capability_size = 80;
+constexpr uint8_t midpoint = 1, timed_flick = 2;
+constexpr uint32_t max_flick_us = 200000;
+constexpr uint64_t full_progress = UINT32_MAX;
+constexpr uint32_t max_pixel_steps = 1024;
+enum class Feature : uint8_t { move = 0, flick = 1, pixel_steps = 2 };
 enum class Operation : uint8_t { Execute = 1, Continue = 2, Cancel = 3, Query = 4 };
 enum class Status : uint8_t {
     Accepted = 1,
@@ -72,11 +78,41 @@ struct Request {
     uint64_t session = 0, command = 0, epoch = 0, generation = 0;
     int32_t dx = 0, dy = 0;
     uint32_t settle_us = 1000, press_us = 10000, return_us = 0, budget_us = 2000000, wait_us = 1000000;
+    uint32_t duration_us = 0;
+    uint64_t expires_ns = 0; // Latest admission time on the proxy's monotonic clock.
+    uint32_t step_fraction = 0; // Outward step length in units of 1 / full_progress of the path.
+    bool flick() const { return flags & timed_flick; }
+    bool stays_at_target() const { return flick() && !button; }
+    uint32_t pixel_steps() const {
+        return step_fraction ? uint32_t((full_progress + step_fraction - 1) / step_fraction) : 0;
+    }
+    uint64_t step_interval_ns(uint32_t poll_us) const {
+        const auto steps = pixel_steps();
+        const auto pace = steps > 1 ? (uint64_t(duration_us) * 1000 + steps - 2) / (steps - 1) : 0;
+        const auto poll = uint64_t(poll_us) * 1000;
+        return pace > poll ? pace : poll;
+    }
+    int step_position(int counts, uint32_t step) const {
+        const auto progress = uint64_t(step) * step_fraction;
+        if (progress >= full_progress)
+            return counts;
+        const auto scaled = int64_t(progress) * counts;
+        const auto half = int64_t(full_progress / 2);
+        return int((scaled + (scaled < 0 ? -half : half)) / int64_t(full_progress));
+    }
 };
-inline std::array<uint8_t, request_size> packet(const Request& r) {
-    std::array<uint8_t, request_size> p{};
+struct RequestPacket {
+    std::array<uint8_t, step_request_size> bytes{};
+    size_t length = request_size;
+    const uint8_t* data() const { return bytes.data(); }
+    size_t size() const { return length; }
+    uint8_t& operator[](size_t index) { return bytes[index]; }
+};
+inline RequestPacket packet(const Request& r) {
+    RequestPacket wire;
+    auto& p = wire.bytes;
     std::memcpy(p.data(), "UPM1", 4);
-    p[4] = 1;
+    p[4] = r.step_fraction ? 2 : 1;
     p[5] = uint8_t(r.operation);
     p[6] = r.flags;
     p[7] = r.button;
@@ -91,11 +127,19 @@ inline std::array<uint8_t, request_size> packet(const Request& r) {
     put32(p.data() + 56, r.return_us);
     put32(p.data() + 60, r.budget_us);
     put32(p.data() + 64, r.wait_us);
-    return p;
+    put32(p.data() + 68, r.duration_us);
+    put64(p.data() + 72, r.expires_ns);
+    if (r.step_fraction) {
+        wire.length = step_request_size;
+        put32(p.data() + 80, r.step_fraction);
+    }
+    return wire;
 }
 inline bool parse(const uint8_t* p, size_t n, Request& r) {
-    if (n != request_size || std::memcmp(p, "UPM1", 4) || p[4] != 1 || p[5] < 1 || p[5] > 4 || (p[6] & ~1u) ||
-        p[7] > 8 || !zero(p + 68, 12))
+    const bool stepped = n == step_request_size;
+    if ((!stepped && n != request_size) || std::memcmp(p, "UPM1", 4) || p[4] != (stepped ? 2 : 1) ||
+        p[5] < 1 || p[5] > 4 ||
+        (p[6] & ~(midpoint | timed_flick)) || p[7] > 8)
         return false;
     r.operation = Operation(p[5]);
     r.flags = p[6];
@@ -111,14 +155,21 @@ inline bool parse(const uint8_t* p, size_t n, Request& r) {
     r.return_us = u32(p + 56);
     r.budget_us = u32(p + 60);
     r.wait_us = u32(p + 64);
+    r.duration_us = u32(p + 68);
+    r.expires_ns = u64(p + 72);
+    r.step_fraction = stepped ? u32(p + 80) : 0;
     return r.session && r.command && r.epoch && r.generation && r.dx >= -32767 && r.dx <= 32767 &&
            r.dy >= -32767 && r.dy <= 32767 && r.settle_us <= 1000000 && r.press_us <= 1000000 &&
            r.return_us <= 1000000 && r.budget_us >= 1000 && r.budget_us <= 5000000 && r.wait_us <= 2000000 &&
-           (!(r.flags & 1) || r.wait_us > 0);
+           (!(r.flags & midpoint) || r.wait_us > 0) &&
+           (!stepped || (r.flick() && r.step_fraction && r.pixel_steps() <= max_pixel_steps)) &&
+           (r.flick() ? r.duration_us <= max_flick_us && r.expires_ns && r.button <= 1 &&
+                            (!r.stays_at_target() || !(r.flags & midpoint))
+                      : !r.duration_us && !r.expires_ns);
 }
 inline bool same(Request a, Request b) {
     a.operation = b.operation = Operation::Execute;
-    return packet(a) == packet(b);
+    return packet(a).bytes == packet(b).bytes;
 }
 struct Ack {
     Status status = Status::Invalid;
@@ -169,22 +220,28 @@ inline bool parse_ack(const uint8_t* p, size_t n, Ack& a) {
 }
 struct Capabilities {
     bool ready = false;
+    Feature feature = Feature::move;
+    bool flick() const { return feature >= Feature::flick; }
+    bool pixel_steps() const { return feature == Feature::pixel_steps; }
     uint8_t buttons = 0;
     uint64_t session = 0, token = 0, epoch = 0, generation = 0, layout = 0;
     uint32_t poll_us = 0, max_segments = 32;
     int32_t xmin = 0, xmax = 0, ymin = 0, ymax = 0;
 };
-inline std::array<uint8_t, query_size> query(uint64_t session, uint64_t token) {
+inline std::array<uint8_t, query_size> query(uint64_t session, uint64_t token, Feature feature = Feature::move) {
     std::array<uint8_t, query_size> p{};
     std::memcpy(p.data(), "UPQ1", 4);
     p[4] = 1;
+    p[5] = uint8_t(feature);
     put64(p.data() + 8, session);
     put64(p.data() + 16, token);
     return p;
 }
-inline bool parse_query(const uint8_t* p, size_t n, uint64_t& session, uint64_t& token) {
-    if (n != query_size || std::memcmp(p, "UPQ1", 4) || p[4] != 1 || !zero(p + 5, 3))
+inline bool parse_query(const uint8_t* p, size_t n, uint64_t& session, uint64_t& token, Feature& feature) {
+    if (n != query_size || std::memcmp(p, "UPQ1", 4) || p[4] != 1 ||
+        p[5] > uint8_t(Feature::pixel_steps) || !zero(p + 6, 2))
         return false;
+    feature = Feature(p[5]);
     session = u64(p + 8);
     token = u64(p + 16);
     return session && token;
@@ -195,6 +252,7 @@ inline std::array<uint8_t, capability_size> packet(const Capabilities& c) {
     p[4] = 1;
     p[5] = c.ready;
     p[6] = c.buttons;
+    p[7] = uint8_t(c.feature);
     put64(p.data() + 8, c.session);
     put64(p.data() + 16, c.token);
     put64(p.data() + 24, c.epoch);
@@ -209,11 +267,13 @@ inline std::array<uint8_t, capability_size> packet(const Capabilities& c) {
     return p;
 }
 inline bool parse_capabilities(const uint8_t* p, size_t n, Capabilities& c) {
-    if (n != capability_size || std::memcmp(p, "UPI1", 4) || p[4] != 1 || p[5] > 1 || p[7] ||
+    if (n != capability_size || std::memcmp(p, "UPI1", 4) || p[4] != 1 || p[5] > 1 ||
+        p[7] > uint8_t(Feature::pixel_steps) ||
         !zero(p + 60, 4) || !zero(p + 76, 4))
         return false;
     c.ready = p[5];
     c.buttons = p[6];
+    c.feature = Feature(p[7]);
     c.session = u64(p + 8);
     c.token = u64(p + 16);
     c.epoch = u64(p + 24);
