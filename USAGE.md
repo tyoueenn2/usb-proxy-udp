@@ -357,8 +357,8 @@ min/max at 44/48/52/56, zero at 60, stable HID-layout fingerprint at 64, maximum
 segments per direction (32) at 72, and zero at 76. Multibyte fields use network
 byte order. This query does not acquire controller ownership.
 
-Feature values are 0 for legacy transactions, 1 for timed flicks, and 2 for
-timed flicks with pixel steps. The Proxy echoes a supported feature in its
+Feature values are 0 for legacy transactions, 1 for timed flicks, 2 for
+timed flicks with pixel steps, and 3 for guidance and hold. The Proxy echoes a supported feature in its
 reply. Older proxies ignore queries for features they lack. A controller can
 probe lower feature values using separate tokens to detect compatible support.
 
@@ -508,3 +508,22 @@ the magnitude of every physical movement along the targetward tangent even if
 the physical direction is reversed. Mode 2 holds XY at zero while centered and
 requires zero direction components. All modes preserve report count, output
 pacing, wheel, and physical buttons. Synthetic output takes priority.
+
+### Guidance and hold
+
+Capability 3 enables `UPG1` for the active UPT3 subscriber. Each 64-byte
+packet starts with `UPG1`, version 1, the physical activation mask, and the
+approach and effective hold percentages. Six big-endian unsigned 64-bit values
+carry the session, sequence token, server epoch, endpoint generation, engagement
+ID, and expiry in the Pi's monotonic nanoseconds. The final eight bytes are
+signed 16-bit target direction X/Y scaled by 10,000, an unsigned 16-bit
+target-cone sine scaled by 1,000, and signed 8-bit idle X/Y counts.
+
+The mixer verifies the current endpoint and accepts at most 30 ms of advice.
+Approach is limited to 25%, hold to 40%, and idle steps to two counts per axis.
+A fresh update replaces the previous idle step. Physical movement clears it.
+Sustained outward hand movement or physical activation release yields locally
+for that engagement. A higher engagement ID enables guidance again. In
+continuous mode the activation mask is zero. To cancel an update, send a higher
+token with the same session, epoch and generation and zero in all other fields
+except the magic and version.

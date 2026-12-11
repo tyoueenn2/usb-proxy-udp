@@ -106,7 +106,7 @@ void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allow
     upx_replay::Tracker movement_replay;
     bool release_pending=false,release_inflight=false;Key release_key{};
     proxy_telemetry::Subscription subscription;proxy_telemetry::Snapshot previous_telemetry;
-    sockaddr_in subscriber{};uint64_t last_telemetry=0,last_steering_token=0;
+    sockaddr_in subscriber{};uint64_t last_telemetry=0,last_steering_token=0,last_guidance_token=0;
 
     auto same_peer=[](const sockaddr_in& a,const sockaddr_in& b){return a.sin_addr.s_addr==b.sin_addr.s_addr&&a.sin_port==b.sin_port;};
     auto depth=[&](){return uint16_t(std::min<size_t>(65535,work.size()+(release_pending?1:0)));};
@@ -359,6 +359,21 @@ void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allow
             }
             continue;
         }
+        if(n>=4&&!std::memcmp(data,"UPG1",4)) {
+            mouse_guidance::Plan plan;
+            if(mouse_guidance::parse(data,size_t(n),plan)&&plan.epoch==server_epoch&&
+               same_peer(subscriber,from)&&subscription.alive(now_ns())&&subscription.version==3&&
+               plan.session==subscription.client&&plan.token>last_guidance_token) {
+                last_guidance_token=plan.token;
+                if(!plan.engagement) {
+                    set_mouse_guidance(plan);
+                } else if((!owned||same_peer(owner,from))&&!mover.active()&&work.empty()&&!release_pending&&
+                          set_mouse_guidance(plan)) {
+                    owner=from;owned=true;last=Clock::now();tracked_generation=plan.generation;
+                }
+            }
+            continue;
+        }
         if(n>=4&&(!std::memcmp(data,"UPS1",4)||!std::memcmp(data,"UPS2",4)||!std::memcmp(data,"UPS3",4))) {
             if(subscription.alive(now_ns())&&!same_peer(subscriber,from)){reply("busy");continue;}
             const auto previous_client=subscription.client;
@@ -366,8 +381,9 @@ void UdpServer::server_loop(SchedulerTimer& timer, std::optional<uint32_t> allow
             if(subscription.accept(data,size_t(n),now_ns())) {
                 if(subscription.client!=previous_client||subscription.version!=previous_version||
                    !same_peer(subscriber,from)) {
-                    last_steering_token=0;
+                    last_steering_token=last_guidance_token=0;
                     clear_mouse_steering();
+                    clear_mouse_guidance();
                 }
                 subscriber=from;last_telemetry=0;
             }

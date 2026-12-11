@@ -511,6 +511,82 @@ void inner_steering_redirects_reversed_reports() {
     assert((physical(-100,50)==std::pair<int,int>{-100,50}));
 }
 
+void guidance_keeps_the_hand_in_control() {
+    Fixture f;
+    auto physical=[&](uint8_t buttons,int x,int y) {
+        f.push_physical(buttons,x,y,0xa1);
+        auto io=f.take();
+        assert(io.mouse_physical&&io.physical_x==x&&io.physical_y==y&&Fixture::buttons(io)==buttons);
+        f.complete(io);
+        return std::pair<int,int>{Fixture::x(io),Fixture::y(io)};
+    };
+    mouse_guidance::Plan plan;
+    plan.session=1;plan.epoch=3;plan.generation=endpoint_snapshot().generation;
+    plan.engagement=1;plan.activation=2;
+    plan.advice={10,0,10'000,0,100,0,0};
+    auto install=[&] {
+        ++plan.token;
+        plan.expires_ns=fake_now+20'000'000;
+        auto wire=mouse_guidance::packet(plan);
+        mouse_guidance::Plan decoded;
+        assert(mouse_guidance::parse(wire.data(),wire.size(),decoded)&&set_mouse_guidance(decoded));
+    };
+    physical(2,0,0);
+    install();
+    const auto approach=physical(2,8,10);
+    assert(approach.first>8&&approach.first<=10&&approach.second==10);
+    assert((physical(2,10,0)==std::pair<int,int>{10,0}));
+    assert((physical(2,0,8)==std::pair<int,int>{0,8}));
+    plan.advice={0,20,10'000,0,1000,1,0};
+    install();
+    assert((physical(2,-5,3)==std::pair<int,int>{-4,3}));
+    assert((physical(2,-5,3)==std::pair<int,int>{-4,3}));
+    for(int i=0;i<6;++i)
+        assert((physical(2,-1,0)==std::pair<int,int>{-1,0}));
+    fake_now+=40'000'000;
+    install();
+    usb_raw_transfer_io none{};
+    assert(!f.pending&&!take_mouse_report(Fixture::address,none));
+    assert((physical(2,-5,3)==std::pair<int,int>{-5,3}));
+
+    // A local release cancels before Receiver sees telemetry and fences delayed advice.
+    physical(0,0,0);
+    physical(2,0,0);
+    fake_now+=40'000'000;
+    install();
+    assert(!f.pending);
+    plan.engagement=plan.token+1;
+    install();
+    assert(f.pending);
+    auto idle=f.take();
+    assert(!idle.mouse_physical&&Fixture::x(idle)==1&&Fixture::y(idle)==0&&Fixture::buttons(idle)==2);
+    f.complete(idle);
+    assert(!f.pending&&!take_mouse_report(Fixture::address,none));
+
+    fake_now+=20'000'000;
+    install();
+    assert(f.pending);
+    physical(2,3,0);
+    assert(!f.pending&&!take_mouse_report(Fixture::address,none));
+    fake_now+=36'000'000;
+    install();
+    assert(f.pending);
+    fake_now+=21'000'000;
+    assert(!take_mouse_report(Fixture::address,none)&&!f.pending);
+    install();
+    physical(0,0,0);
+    physical(2,0,0);
+    install();
+    assert(!f.pending&&!take_mouse_report(Fixture::address,none));
+
+    plan.engagement=plan.token+1;
+    install();
+    assert(f.pending);
+    // Some mice send unchanged reports while still. The idle step keeps that report's fields.
+    assert((physical(2,0,0)==std::pair<int,int>{1,0}));
+    assert(!f.pending&&!take_mouse_report(Fixture::address,none));
+}
+
 int main() {
     set_mouse_mixer_clock_for_test(fake_clock);
     transaction_writer_accounting();
@@ -524,6 +600,7 @@ int main() {
     physical_report_history();
     steering_rotates_the_physical_report();
     inner_steering_redirects_reversed_reports();
+    guidance_keeps_the_hand_in_control();
     cadence_fairness_and_residence(8000);cadence_fairness_and_residence(1000);cadence_fairness_and_residence(125);
     set_mouse_mixer_clock_for_test(nullptr);
     std::cout<<"Mixer ordering, fusion, masks, overflow, retries, bounds, fairness and fake cadences passed\n";

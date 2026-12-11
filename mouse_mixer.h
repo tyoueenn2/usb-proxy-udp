@@ -1,5 +1,6 @@
 #pragma once
 #include "mouse_protocol.h"
+#include "mouse_guidance_protocol.h"
 #include "mouse_history_protocol.h"
 #include <cstdint>
 #include <functional>
@@ -61,6 +62,8 @@ EndpointSnapshot endpoint_snapshot();
 bool physical_mouse_history(mouse_history::Reply& reply);
 bool set_mouse_steering(const mouse_history::Steering& plan);
 void clear_mouse_steering();
+bool set_mouse_guidance(const mouse_guidance::Plan& plan);
+void clear_mouse_guidance();
 uint64_t mouse_residence_p99_ns();
 std::string mouse_state_text();
 EnqueueResult enqueue_report(MouseCommand command,uint8_t persistent,uint8_t scheduled,

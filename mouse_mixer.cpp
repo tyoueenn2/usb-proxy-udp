@@ -104,6 +104,12 @@ struct ActiveSteering {
     mouse_history::SteeringMode mode;
     double unit_x=0,unit_y=0;
 };
+struct Guidance {
+    std::optional<mouse_guidance::Plan> plan;
+    uint64_t session=0,engagement=0,received_ns=0,last_idle_ns=0;
+    double unit_x=0,unit_y=0,cone_slope=0,outward=0,residual_x=0,residual_y=0;
+    bool yielded=false,idle_pending=false;
+};
 struct Endpoint {
     thread_info* info=nullptr;
     int interface_number=0;
@@ -115,6 +121,7 @@ struct Endpoint {
     std::deque<uint64_t> residence_ns;
     PhysicalHistory physical_history;
     std::optional<ActiveSteering> steering;
+    Guidance guidance;
     uint64_t steering_abort_ms=0;
     uint8_t physical_buttons=0,submitted_physical_buttons=0;
     uint8_t persistent_buttons=0,scheduled_buttons=0;
@@ -161,7 +168,8 @@ struct WakeScheduler {
 
 void update_pending(Endpoint& endpoint) {
     if(endpoint.info&&endpoint.info->mouse_synthetic_pending)
-        endpoint.info->mouse_synthetic_pending->store(!endpoint.synthetic.empty(),std::memory_order_release);
+        endpoint.info->mouse_synthetic_pending->store(
+            !endpoint.synthetic.empty()||endpoint.guidance.idle_pending,std::memory_order_release);
 }
 void cache_layout(Endpoint& endpoint,const MouseProfile& profile) {
     // Stable layout fingerprint, independent of process/generation numbers.
@@ -241,6 +249,99 @@ void abort_steering(Endpoint& endpoint,uint64_t now) {
     endpoint.steering_abort_ms=now/mouse_history::tick_ns;
 }
 
+constexpr uint64_t guidance_idle_after_motion_ns=35'000'000,guidance_idle_period_ns=12'000'000;
+constexpr double guidance_pull_counts=16;
+
+void cancel_guidance(Endpoint& endpoint) {
+    auto& guide=endpoint.guidance;
+    guide.plan.reset();
+    guide.residual_x=guide.residual_y=0;
+    if(guide.idle_pending) {
+        guide.idle_pending=false;
+        update_pending(endpoint);
+    }
+}
+
+void observe_guidance_input(Endpoint& endpoint,uint64_t now,int x,int y) {
+    auto& guide=endpoint.guidance;
+    if(!guide.plan)return;
+    if(guide.plan->activation&&!(endpoint.physical_buttons&guide.plan->activation)) {
+        guide.yielded=true;
+        cancel_guidance(endpoint);
+        return;
+    }
+    if(!x&&!y)return;
+    if(guide.idle_pending) {
+        guide.idle_pending=false;
+        update_pending(endpoint);
+    }
+    if(now>guide.plan->expires_ns&&now-guide.plan->expires_ns>mouse_guidance::lifetime_ns)return;
+    // The raw hand displacement counts even if this report is later coalesced or attenuated.
+    const double inward=(guide.unit_x||guide.unit_y)?x*guide.unit_x+y*guide.unit_y:-std::hypot(x,y);
+    guide.outward=std::max(0.,guide.outward-inward);
+    if(guide.outward>=guidance_pull_counts) {
+        guide.yielded=true;
+        cancel_guidance(endpoint);
+    }
+}
+
+void guide_physical(Endpoint& endpoint,const usb_raw_transfer_io& io,uint64_t now,int& x,int& y) {
+    auto& guide=endpoint.guidance;
+    if(!guide.plan||now>=guide.plan->expires_ns||io.physical_queued_ns<guide.received_ns)
+        return;
+    const auto& a=guide.plan->advice;
+    const double inward=x*guide.unit_x+y*guide.unit_y;
+    double change=0;
+    if(inward>0&&a.approach) {
+        const double miss=std::abs(y*guide.unit_x-x*guide.unit_y)*guide.cone_slope-inward;
+        change=std::clamp(miss,0.,std::hypot(x,y)*a.approach/100);
+    } else if(inward<0&&a.hold) {
+        change=-inward*a.hold/100;
+    }
+    if(!change) {
+        guide.residual_x=guide.residual_y=0;
+        return;
+    }
+    const double amount_x=change*guide.unit_x+guide.residual_x;
+    const double amount_y=change*guide.unit_y+guide.residual_y;
+    const double step_x=amount_x*guide.unit_x>0?std::round(amount_x):0;
+    const double step_y=amount_y*guide.unit_y>0?std::round(amount_y):0;
+    const double next_x=x+step_x,next_y=y+step_y;
+    if(next_x<endpoint.profile.x.minimum||next_x>endpoint.profile.x.maximum||
+       next_y<endpoint.profile.y.minimum||next_y>endpoint.profile.y.maximum||
+       (inward<0&&next_x*guide.unit_x+next_y*guide.unit_y>=0)) {
+        // A small outward report can round to zero. Pass it through in that case.
+        guide.residual_x=guide.residual_y=0;
+        return;
+    }
+    guide.residual_x=amount_x*guide.unit_x>0?amount_x-step_x:0;
+    guide.residual_y=amount_y*guide.unit_y>0?amount_y-step_y:0;
+    x=int(next_x);y=int(next_y);
+}
+
+bool take_idle_guidance(Endpoint& endpoint,uint64_t now,int& x,int& y) {
+    auto& guide=endpoint.guidance;
+    if(!guide.idle_pending)return false;
+    guide.idle_pending=false;
+    update_pending(endpoint);
+    if(!guide.plan||now>=guide.plan->expires_ns||
+       now-endpoint.last_motion_ns<guidance_idle_after_motion_ns||
+       now-guide.last_idle_ns<guidance_idle_period_ns)
+        return false;
+    x=guide.plan->advice.idle_x;y=guide.plan->advice.idle_y;
+    guide.last_idle_ns=now;
+    return true;
+}
+
+bool prepare_standalone(Endpoint& endpoint,usb_raw_transfer_io& io) {
+    const auto& base=endpoint.submitted_template.empty()?endpoint.latest:endpoint.submitted_template;
+    if(base.empty())return false;
+    io={};io.inner.ep=endpoint.info->ep_num;io.inner.length=endpoint.profile.size;
+    std::memcpy(io.data,base.data(),base.size());
+    for(const auto& field:endpoint.profile.relative)field.put(reinterpret_cast<uint8_t*>(io.data),0);
+    return true;
+}
+
 void steer_physical(Endpoint& endpoint,const usb_raw_transfer_io& io,uint64_t now,int& x,int& y) {
     if(!endpoint.steering||(!x&&!y))
         return;
@@ -304,6 +405,7 @@ void invalidate_interface(int number) {
         endpoint.layout=0;endpoint.supported=0;endpoint.physical_history={};
         endpoint.hand_dx=endpoint.hand_dy=0;
         abort_steering(endpoint,monotonic_ns());
+        endpoint.guidance={};
         endpoint.persistent_buttons=endpoint.scheduled_buttons=0;
         endpoint.inflight=false;endpoint.inflight_id=0;endpoint.generation=++next_generation;
         update_pending(endpoint);if(endpoint.info)endpoint.info->data_cond->notify_all();
@@ -389,6 +491,7 @@ void queue_physical_mouse_report(uint8_t address,usb_raw_transfer_io& io) {
                endpoint.steering->radius)
             abort_steering(endpoint,io.physical_queued_ns);
     }
+    observe_guidance_input(endpoint,io.physical_queued_ns,io.physical_x,io.physical_y);
     ++endpoint.physical_received;if(selected<0){selected=address;wake.changed=true;}
 }
 
@@ -478,6 +581,7 @@ bool set_mouse_steering(const mouse_history::Steering& plan) {
         steering.unit_x=plan.tangent[0]/length;
         steering.unit_y=plan.tangent[1]/length;
     }
+    cancel_guidance(endpoint);
     endpoint.steering=steering;
     return true;
 }
@@ -487,6 +591,58 @@ void clear_mouse_steering() {
     const auto found=endpoints.find(selected);
     if(found!=endpoints.end()&&found->second.steering)
         abort_steering(found->second,monotonic_ns());
+}
+
+bool set_mouse_guidance(const mouse_guidance::Plan& plan) {
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    const auto found=endpoints.find(selected);
+    if(found==endpoints.end()||found->second.generation!=plan.generation)return false;
+    auto& endpoint=found->second;
+    auto& guide=endpoint.guidance;
+    if(!plan.engagement) {
+        if(guide.session==plan.session)cancel_guidance(endpoint);
+        return true;
+    }
+    const auto now=monotonic_ns();
+    if(endpoint.latest.empty()||!endpoint.synthetic.empty()||plan.expires_ns<=now||
+       plan.expires_ns-now>mouse_guidance::lifetime_ns)
+        return false;
+    if(guide.session!=plan.session||guide.engagement!=plan.engagement) {
+        if(guide.session==plan.session&&plan.engagement<guide.engagement)return false;
+        guide.session=plan.session;guide.engagement=plan.engagement;
+        guide.yielded=false;guide.outward=0;
+        cancel_guidance(endpoint);
+    }
+    if(plan.activation&&!(endpoint.physical_buttons&plan.activation)) {
+        guide.yielded=true;
+        cancel_guidance(endpoint);
+    }
+    if(guide.yielded)return true;
+    if(endpoint.steering)abort_steering(endpoint,now);
+    guide.plan=plan;guide.received_ns=now;
+    const auto& a=plan.advice;
+    const double magnitude=std::hypot(a.x,a.y);
+    guide.unit_x=magnitude?a.x/magnitude:0;
+    guide.unit_y=magnitude?a.y/magnitude:0;
+    const double cone=double(a.cone_sin)/mouse_guidance::cone_scale;
+    guide.cone_slope=std::sqrt(std::max(0.,1-cone*cone))/cone;
+    guide.idle_pending=(a.idle_x||a.idle_y)&&
+        now-endpoint.last_motion_ns>=guidance_idle_after_motion_ns&&
+        now-guide.last_idle_ns>=guidance_idle_period_ns&&
+        a.idle_x>=endpoint.profile.x.minimum&&a.idle_x<=endpoint.profile.x.maximum&&
+        a.idle_y>=endpoint.profile.y.minimum&&a.idle_y<=endpoint.profile.y.maximum;
+    update_pending(endpoint);
+    if(guide.idle_pending)endpoint.info->data_cond->notify_all();
+    return true;
+}
+
+void clear_mouse_guidance() {
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    const auto found=endpoints.find(selected);
+    if(found==endpoints.end())return;
+    auto& endpoint=found->second;
+    endpoint.guidance={};
+    update_pending(endpoint);
 }
 
 uint64_t mouse_residence_p99_ns() {
@@ -532,6 +688,7 @@ EnqueueResult enqueue_report(MouseCommand command,uint8_t persistent,uint8_t sch
     }
     if(endpoint.synthetic.size()>=MAX_SYNTHETIC_ITEMS)return EnqueueResult::QueueFull;
     if(endpoint.steering)abort_steering(endpoint,monotonic_ns());
+    cancel_guidance(endpoint);
     SyntheticItem item;item.id=endpoint.next_item++;item.generation=endpoint.generation;
     item.deadline_ns=latest?monotonic_ns()+25000000:0;
     item.physical_barrier=endpoint.physical_barrier;
@@ -547,6 +704,7 @@ EndpointSnapshot clear_synthetic_state() {
     if(found==endpoints.end())return result;
     auto& endpoint=found->second;endpoint.synthetic.clear();endpoint.inflight=false;endpoint.inflight_id=0;
     abort_steering(endpoint,result.snapshot_ns);
+    cancel_guidance(endpoint);
     // The scheduler clears desired state immediately. These masks describe the last
     // successful USB write and become zero only when the final release completes.
     update_pending(endpoint);endpoint.info->data_cond->notify_all();result.ready=!endpoint.latest.empty();
@@ -564,7 +722,14 @@ bool take_mouse_report(uint8_t address,usb_raw_transfer_io& io) {
     bool have_physical=!physical.empty(),have_synthetic=!endpoint.synthetic.empty();
     if(have_synthetic&&endpoint.synthetic.front().guard_activity!=UINT64_MAX&&
        endpoint.synthetic.front().guard_activity!=endpoint.activity)have_synthetic=false;
-    if(!have_physical&&!have_synthetic)return false;
+    if(!have_physical&&!have_synthetic) {
+        int x=0,y=0;
+        if(!take_idle_guidance(endpoint,now,x,y)||!prepare_standalone(endpoint,io))return false;
+        io.mouse_managed=1;io.mouse_generation=endpoint.generation;io.mouse_endpoint_instance=endpoint.instance;
+        io.mouse_final_buttons=endpoint.submitted_physical_buttons|endpoint.persistent_buttons|endpoint.scheduled_buttons;
+        apply_known_fields(endpoint.profile,io,x,y,0,0,io.mouse_final_buttons);
+        return true;
+    }
 
     bool fuse=false,buttons_only=false,standalone=false,competing=false;
     MouseCommand fusion_motion;
@@ -596,8 +761,14 @@ bool take_mouse_report(uint8_t address,usb_raw_transfer_io& io) {
         }
         if(compatible) {
             int x=io.physical_x,y=io.physical_y;
-            if(!have_synthetic)
-                steer_physical(endpoint,io,now,x,y);
+            if(!have_synthetic) {
+                if(endpoint.steering)
+                    steer_physical(endpoint,io,now,x,y);
+                else if(x||y)
+                    guide_physical(endpoint,io,now,x,y);
+                else if(!io.physical_wheel&&!io.physical_pan)
+                    take_idle_guidance(endpoint,now,x,y);
+            }
             x+=applied.x;y+=applied.y;
             int wheel=io.physical_wheel+applied.wheel,pan=io.physical_pan+applied.pan;
             io.mouse_final_buttons=io.physical_buttons|persistent|scheduled;
@@ -607,11 +778,8 @@ bool take_mouse_report(uint8_t address,usb_raw_transfer_io& io) {
     }
 
     if(!have_synthetic)return false;
-    auto& item=endpoint.synthetic.front();const auto& base=endpoint.submitted_template.empty()?endpoint.latest:endpoint.submitted_template;
-    if(base.empty())return false;
-    io={};io.inner.ep=endpoint.info->ep_num;io.inner.length=endpoint.profile.size;
-    std::memcpy(io.data,base.data(),base.size());
-    for(const auto& field:endpoint.profile.relative)field.put(reinterpret_cast<uint8_t*>(io.data),0);
+    auto& item=endpoint.synthetic.front();
+    if(!prepare_standalone(endpoint,io))return false;
     MouseCommand command=item.remaining;command.buttons=item.persistent|item.scheduled;
     auto part=first_mouse_report(endpoint.profile,command);if(!part)return false;
     MouseCommand applied=*part;endpoint.profile.encode(applied,reinterpret_cast<uint8_t*>(io.data));
