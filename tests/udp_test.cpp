@@ -637,6 +637,46 @@ void subscribed_physical_history() {
     close(other);
 }
 
+void subscribed_guidance() {
+    Fixture f;
+    constexpr uint64_t session=41;
+    f.physical(2);
+    auto query=move_protocol::query(session,1,move_protocol::Feature::guidance);
+    f.send_bytes(query.data(),query.size());
+    std::array<uint8_t,256> bytes{};
+    move_protocol::Capabilities caps;
+    assert(f.wait_until([&] {
+        const auto n=recv(f.fd,bytes.data(),bytes.size(),0);
+        return n>0&&move_protocol::parse_capabilities(bytes.data(),size_t(n),caps);
+    }));
+    assert(caps.ready&&caps.session==session&&caps.feature==move_protocol::Feature::guidance&&!caps.flick());
+    mouse_guidance::Plan plan{session,2,caps.epoch,caps.generation,1,0,2,{10,0,10'000,0,100,1,0}};
+    const auto send_plan=[&] {
+        plan.expires_ns=endpoint_snapshot().snapshot_ns+mouse_guidance::lifetime_ns;
+        auto packet=mouse_guidance::packet(plan);
+        f.send_bytes(packet.data(),packet.size());
+    };
+    const auto idle_reports=[&] {
+        const auto rows=f.since(0);
+        return std::count_if(rows.begin(),rows.end(),[](const Written& r){return !r.physical&&r.x==1&&r.buttons==2;});
+    };
+    send_plan();
+    query[0]='U';query[1]='P';query[2]='S';query[3]='3';query[4]=query[5]=0;
+    f.send_bytes(query.data(),query.size());
+    assert(f.wait_until([&] {
+        const auto n=recv(f.fd,bytes.data(),bytes.size(),0);
+        return n>=4&&!std::memcmp(bytes.data(),"UPT3",4);
+    }));
+    assert(idle_reports()==0);
+    ++plan.token;
+    send_plan();
+    assert(f.wait_until([&]{return idle_reports()==1;}));
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    send_plan(); // A duplicate token cannot emit another idle step.
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    assert(idle_reports()==1);
+}
+
 void restart_listener() {
     Fixture f;
     const auto epoch = [&] {
@@ -678,6 +718,7 @@ int main() {
     move_transaction_udp();
     timed_flick_udp();
     subscribed_physical_history();
+    subscribed_guidance();
     no_endpoint_statuses();
     delayed_upx_replay_tests();
     Fixture f;

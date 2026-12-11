@@ -12,7 +12,7 @@ constexpr uint8_t midpoint = 1, timed_flick = 2;
 constexpr uint32_t max_flick_us = 200000;
 constexpr uint64_t full_progress = UINT32_MAX;
 constexpr uint32_t max_pixel_steps = 1024;
-enum class Feature : uint8_t { move = 0, flick = 1, pixel_steps = 2 };
+enum class Feature : uint8_t { move = 0, flick = 1, pixel_steps = 2, guidance = 3 };
 enum class Operation : uint8_t { Execute = 1, Continue = 2, Cancel = 3, Query = 4 };
 enum class Status : uint8_t {
     Accepted = 1,
@@ -221,7 +221,7 @@ inline bool parse_ack(const uint8_t* p, size_t n, Ack& a) {
 struct Capabilities {
     bool ready = false;
     Feature feature = Feature::move;
-    bool flick() const { return feature >= Feature::flick; }
+    bool flick() const { return feature == Feature::flick || feature == Feature::pixel_steps; }
     bool pixel_steps() const { return feature == Feature::pixel_steps; }
     uint8_t buttons = 0;
     uint64_t session = 0, token = 0, epoch = 0, generation = 0, layout = 0;
@@ -239,7 +239,7 @@ inline std::array<uint8_t, query_size> query(uint64_t session, uint64_t token, F
 }
 inline bool parse_query(const uint8_t* p, size_t n, uint64_t& session, uint64_t& token, Feature& feature) {
     if (n != query_size || std::memcmp(p, "UPQ1", 4) || p[4] != 1 ||
-        p[5] > uint8_t(Feature::pixel_steps) || !zero(p + 6, 2))
+        p[5] > uint8_t(Feature::guidance) || !zero(p + 6, 2))
         return false;
     feature = Feature(p[5]);
     session = u64(p + 8);
@@ -268,7 +268,7 @@ inline std::array<uint8_t, capability_size> packet(const Capabilities& c) {
 }
 inline bool parse_capabilities(const uint8_t* p, size_t n, Capabilities& c) {
     if (n != capability_size || std::memcmp(p, "UPI1", 4) || p[4] != 1 || p[5] > 1 ||
-        p[7] > uint8_t(Feature::pixel_steps) ||
+        p[7] > uint8_t(Feature::guidance) ||
         !zero(p + 60, 4) || !zero(p + 76, 4))
         return false;
     c.ready = p[5];
