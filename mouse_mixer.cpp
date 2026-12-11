@@ -109,6 +109,7 @@ struct Guidance {
     uint64_t session=0,engagement=0,received_ns=0,last_idle_ns=0;
     double unit_x=0,unit_y=0,cone_slope=0,outward=0,residual_x=0,residual_y=0;
     double centered_x=0,centered_y=0;
+    uint8_t activation=0;
     bool yielded=false,idle_pending=false;
 };
 struct Endpoint {
@@ -266,13 +267,13 @@ void cancel_guidance(Endpoint& endpoint) {
 
 void observe_guidance_input(Endpoint& endpoint,uint64_t now,int x,int y) {
     auto& guide=endpoint.guidance;
-    if(!guide.plan)return;
-    if(guide.plan->activation&&!(endpoint.physical_buttons&guide.plan->activation)) {
+    if(guide.yielded)return;
+    if(guide.activation&&!(endpoint.physical_buttons&guide.activation)) {
         guide.yielded=true;
         cancel_guidance(endpoint);
         return;
     }
-    if(!x&&!y)return;
+    if(!guide.plan||(!x&&!y))return;
     if(guide.idle_pending) {
         guide.idle_pending=false;
         update_pending(endpoint);
@@ -619,7 +620,8 @@ bool set_mouse_guidance(const mouse_guidance::Plan& plan) {
         guide.yielded=false;guide.outward=0;
         cancel_guidance(endpoint);
     }
-    if(plan.activation&&!(endpoint.physical_buttons&plan.activation)) {
+    guide.activation=plan.activation;
+    if(guide.activation&&!(endpoint.physical_buttons&guide.activation)) {
         guide.yielded=true;
         cancel_guidance(endpoint);
     }

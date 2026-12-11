@@ -594,6 +594,14 @@ void guidance_keeps_the_hand_in_control() {
     plan.advice={0,20,10'000,0,1000,1,0};
     install();
     assert(f.pending); // Opposite counts at the center cancel out as displacement.
+
+    mouse_guidance::Plan cancel;
+    cancel.session=plan.session;cancel.generation=plan.generation;
+    assert(set_mouse_guidance(cancel)&&!f.pending);
+    physical(0,0,0);
+    physical(2,0,0);
+    install();
+    assert(!f.pending); // A release while the target was lost still fences this engagement.
 }
 
 int main() {
