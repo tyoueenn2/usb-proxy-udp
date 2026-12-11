@@ -108,6 +108,7 @@ struct Guidance {
     std::optional<mouse_guidance::Plan> plan;
     uint64_t session=0,engagement=0,received_ns=0,last_idle_ns=0;
     double unit_x=0,unit_y=0,cone_slope=0,outward=0,residual_x=0,residual_y=0;
+    double centered_x=0,centered_y=0;
     bool yielded=false,idle_pending=false;
 };
 struct Endpoint {
@@ -256,6 +257,7 @@ void cancel_guidance(Endpoint& endpoint) {
     auto& guide=endpoint.guidance;
     guide.plan.reset();
     guide.residual_x=guide.residual_y=0;
+    guide.centered_x=guide.centered_y=0;
     if(guide.idle_pending) {
         guide.idle_pending=false;
         update_pending(endpoint);
@@ -277,9 +279,13 @@ void observe_guidance_input(Endpoint& endpoint,uint64_t now,int x,int y) {
     }
     if(now>guide.plan->expires_ns&&now-guide.plan->expires_ns>mouse_guidance::lifetime_ns)return;
     // The raw hand displacement counts even if this report is later coalesced or attenuated.
-    const double inward=(guide.unit_x||guide.unit_y)?x*guide.unit_x+y*guide.unit_y:-std::hypot(x,y);
-    guide.outward=std::max(0.,guide.outward-inward);
-    if(guide.outward>=guidance_pull_counts) {
+    guide.centered_x+=x;guide.centered_y+=y;
+    if(guide.unit_x||guide.unit_y) {
+        const double inward=guide.centered_x*guide.unit_x+guide.centered_y*guide.unit_y;
+        guide.outward=std::max(0.,guide.outward-inward);
+        guide.centered_x=guide.centered_y=0;
+    }
+    if(guide.outward+std::hypot(guide.centered_x,guide.centered_y)>=guidance_pull_counts) {
         guide.yielded=true;
         cancel_guidance(endpoint);
     }
@@ -631,8 +637,16 @@ bool set_mouse_guidance(const mouse_guidance::Plan& plan) {
         now-guide.last_idle_ns>=guidance_idle_period_ns&&
         a.idle_x>=endpoint.profile.x.minimum&&a.idle_x<=endpoint.profile.x.maximum&&
         a.idle_y>=endpoint.profile.y.minimum&&a.idle_y<=endpoint.profile.y.maximum;
-    update_pending(endpoint);
-    if(guide.idle_pending)endpoint.info->data_cond->notify_all();
+    if(guide.idle_pending) {
+        {
+            // Publish the new work under the same lock as the writer's wait predicate.
+            std::lock_guard<std::mutex> queue_lock(*endpoint.info->data_mutex);
+            update_pending(endpoint);
+        }
+        endpoint.info->data_cond->notify_all();
+    } else {
+        update_pending(endpoint);
+    }
     return true;
 }
 

@@ -585,6 +585,15 @@ void guidance_keeps_the_hand_in_control() {
     // Some mice send unchanged reports while still. The idle step keeps that report's fields.
     assert((physical(2,0,0)==std::pair<int,int>{1,0}));
     assert(!f.pending&&!take_mouse_report(Fixture::address,none));
+
+    plan.advice={0,20,0,0,1000,0,0};
+    install();
+    for(int i=0;i<20;++i)
+        physical(2,i%2?1:-1,0);
+    fake_now+=40'000'000;
+    plan.advice={0,20,10'000,0,1000,1,0};
+    install();
+    assert(f.pending); // Opposite counts at the center cancel out as displacement.
 }
 
 int main() {
