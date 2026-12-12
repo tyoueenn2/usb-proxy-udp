@@ -4,6 +4,7 @@
 #include "misc.h"
 #include "udp_server.h"
 #include "usb_capture.h"
+#include "config_check.h"
 #include <cerrno>
 #include <cstdlib>
 
@@ -22,26 +23,31 @@ std::string customized_config_file = "config.json";
 bool reset_device_before_proxy = true;
 bool bmaxpacketsize0_must_greater_than_64 = true;
 
-void usage() {
-	printf("Usage:\n");
-	printf("\t--record_usb: record host enumeration and initial mouse reports to a new JSONL file\n");
-	printf("\t-h/--help: print this help message\n");
-	printf("\t-v/--verbose: increase verbosity\n");
-	printf("\t--device: use specific device\n");
-	printf("\t--driver: use specific driver\n");
-	printf("\t--vendor_id: use specific vendor_id of USB device\n");
-	printf("\t--product_id: use specific product_id of USB device\n");
-	printf("\t--enable_injection: enable the injection feature\n");
-	printf("\t--injection_file: specify the file that contains injection rules\n");
-	printf("\t--enable_customized_config: enable the customized config feature\n");
-	printf("\t--debug_level: set debug verbosity (0=off, 1=basic, 2=detailed, 3=full hex)\n");
-	printf("\t--descriptor_file: file to save USB descriptors (default: usb_descriptors.json)\n\n");
-	printf("* If `device` not specified, `usb-proxy` will use `dummy_udc.0` as default device.\n");
-	printf("* If `driver` not specified, `usb-proxy` will use `dummy_udc` as default driver.\n");
-	printf("* If both `vendor_id` and `product_id` not specified, `usb-proxy` will connect\n");
-	printf("  the first USB device it can find.\n");
-	printf("* If `injection_file` not specified, `usb-proxy` will use `injection.json` by default.\n\n");
-	exit(1);
+void usage(FILE* stream) {
+	fputs(R"(Usage: usb-proxy [options]
+
+USB passthrough
+  --device NAME            Gadget controller (default dummy_udc.0)
+  --driver NAME            Gadget driver (default dummy_udc)
+  --vendor_id HEX          Filter by USB vendor ID, e.g. 046d
+  --product_id HEX         Filter by USB product ID
+  --descriptor_file PATH   Save descriptors (default usb_descriptors.json)
+  --record_usb PATH        Record enumeration and initial reports to a new JSONL file
+
+Optional settings
+  --enable_injection       Listen for mouse commands on UDP 12345
+  --injection_file PATH    Rules for --enable_injection (default injection.json)
+  --enable_customized_config
+                           Read config.json from the current directory
+
+Diagnostics
+  --check-config           Check options and enabled JSON files without opening USB or UDP
+  --debug_level 0..3       Off, basic, detailed or hex dump
+  -v, --verbose            Increase verbosity
+  -h, --help               Show this help
+
+Without device filters the first matching USB device is selected.
+)", stream);
 }
 
 void handle_signal(int signum) {
@@ -175,9 +181,11 @@ int main(int argc, char **argv)
 	sigaction(SIGTERM, &action, NULL);
 	sigaction(SIGINT, &action, NULL);
 
+	bool check_config = false;
 	int opt, lopt, loidx;
 	const char *optstring = "hv";
 	const struct option long_options[] = {
+		{"check-config", no_argument, &lopt, 13},
 		{"help", no_argument, &lopt, 1},
 		{"verbose", no_argument, &lopt, 2},
 		{"device", required_argument, &lopt, 3},
@@ -197,13 +205,14 @@ int main(int argc, char **argv)
 			opt = lopt;
 		switch (opt) {
 		case 'h':
-			usage();
-			break;
+		case 1:
+			usage(stdout);
+			return 0;
 		case 'v':
 			verbose_level++;
 			break;
-		case 1:
-			usage();
+		case 13:
+			check_config = true;
 			break;
 		case 2:
 			verbose_level++;
@@ -249,58 +258,42 @@ int main(int argc, char **argv)
 			break;
 
 		default:
-			usage();
+			usage(stderr);
 			return 1;
 		}
 	}
-	printf("Device is: %s\n", device);
-	if(!recording_file.empty() && !capture_open(recording_file)) {
-		fprintf(stderr,"Cannot create recording (file exists or is not writable): %s\n",recording_file.c_str());return 1;
+	if (optind < argc) {
+		fprintf(stderr, "Unexpected argument '%s'. Run usb-proxy --help for options.\n", argv[optind]);
+		return 1;
 	}
-	printf("Driver is: %s\n", driver);
-	printf("vendor_id is: %d\n", vendor_id);
-	printf("product_id is: %d\n", product_id);
+	printf("USB controller  %s (%s)\n", device, driver);
+	printf("Device filter   ");
+	if (vendor_id < 0) printf("any vendor"); else printf("vendor %04x", unsigned(vendor_id));
+	if (product_id < 0) printf(", any product\n"); else printf(", product %04x\n", unsigned(product_id));
+	printf("Mouse commands  %s\n", injection_enabled ? "UDP 12345 requested" : "off (USB passthrough)");
+	printf("Descriptors     %s\n", descriptor_file.c_str());
+	if (!recording_file.empty()) printf("Recording       %s\n", recording_file.c_str());
 
 	if (injection_enabled) {
-		printf("Injection enabled\n");
-		if (injection_file.empty()) {
-			printf("Injection file not specified\n");
+		const auto issue = proxy_config::read(injection_file, true, injection_config);
+		if (!issue.empty()) {
+			fprintf(stderr, "%s\n", issue.c_str());
 			return 1;
 		}
-		struct stat buffer;
-		if (stat(injection_file.c_str(), &buffer) != 0) {
-			printf("Injection file %s not found\n", injection_file.c_str());
-			return 1;
-		}
-
-		Json::Reader jsonReader;
-		std::ifstream ifs(injection_file.c_str());
-		if (jsonReader.parse(ifs, injection_config))
-			printf("Parsed injection file: %s\n", injection_file.c_str());
-		else {
-			printf("Error parsing injection file: %s\n", injection_file.c_str());
-			return 1;
-		}
-		ifs.close();
+		printf("Injection rules %s (checked)\n", injection_file.c_str());
+		if (!UdpServer::check_config()) return 1;
+	} else if (injection_file != "injection.json") {
+		fprintf(stderr, "Warning: --injection_file is ignored without --enable_injection.\n");
 	}
 
 	if (customized_config_enabled) {
-		struct stat buffer;
-		if (stat(customized_config_file.c_str(), &buffer) != 0) {
-			printf("Customized config file %s not found\n", customized_config_file.c_str());
-			return 1;
-		}
-
-		Json::Reader jsonReader;
-		std::ifstream ifs(customized_config_file.c_str());
 		Json::Value customized_config;
-		if (jsonReader.parse(ifs, customized_config))
-			printf("Parsed customized config file: %s\n", customized_config_file.c_str());
-		else {
-			printf("Error parsing customized config file: %s\n", customized_config_file.c_str());
+		const auto issue = proxy_config::read(customized_config_file, false, customized_config);
+		if (!issue.empty()) {
+			fprintf(stderr, "%s\n", issue.c_str());
 			return 1;
 		}
-		ifs.close();
+		printf("Custom settings %s (checked)\n", customized_config_file.c_str());
 
 		if (customized_config["reset_device_before_proxy"] == false) {
 			printf("reset_device_before_proxy set to false\n");
@@ -312,6 +305,15 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (check_config) {
+		puts("Options and enabled JSON files passed. USB, UDP and output paths were not tested.");
+		return 0;
+	}
+	if(!recording_file.empty() && !capture_open(recording_file)) {
+		fprintf(stderr,"Cannot create recording (file exists or is not writable): %s\n",recording_file.c_str());return 1;
+	}
+	puts("Waiting for a matching USB device. Press Ctrl+C to stop.");
+	fflush(stdout);
 	while (!please_stop_ep0 && connect_device(vendor_id, product_id)) {
 		disconnect_device();
 		if (!please_stop_ep0) sleep(1);
@@ -337,7 +339,14 @@ int main(int argc, char **argv)
 
 	UdpServer udp_server(12345);
 	const bool started = !injection_enabled || udp_server.start();
-	if (started) ep0_loop(fd);
+	if (started) {
+		puts(injection_enabled ? "Running with UDP 12345. Press Ctrl+C to stop." :
+		                         "USB passthrough running. Press Ctrl+C to stop.");
+		fflush(stdout);
+		ep0_loop(fd);
+	} else {
+		fprintf(stderr, "Could not start UDP 12345. Check the error above and any other running proxy.\n");
+	}
 
 	udp_server.stop();
 	udp_server.join();

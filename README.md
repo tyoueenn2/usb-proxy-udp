@@ -9,6 +9,23 @@ Physical mouse ──USB──> Raspberry Pi 4 ──USB gadget──> Target PC
 Controller PC ──UDP───────────┘
 ```
 
+## Check setup before connecting
+
+Run ./usb-proxy --help to see the grouped options. Add --check-config to
+your normal command to review device filters, UDP mode and enabled JSON files.
+
+    ./usb-proxy --enable_injection --check-config
+
+This checks USB_PROXY_BIND and USB_PROXY_PEER IPv4 values when set, then
+exits before opening USB, binding UDP or creating output files. Enabled JSON
+files are checked for syntax, duplicate keys and field types. Errors identify
+the file and affected rule or setting. Use --enable_customized_config to also
+check config.json. Remove --check-config to start the proxy.
+
+Content rules require nonempty patterns. Replacements are applied once per
+non-overlapping match. Inserted text is skipped during that pattern’s pass,
+so replacing a string with itself cannot stall the proxy.
+
 ## Features
 
 - Live physical mouse passthrough with descriptor-driven report translation.

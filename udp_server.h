@@ -10,6 +10,7 @@ class UdpServer {
 public:
     explicit UdpServer(int port) : port(port) {}
     ~UdpServer() { stop(); }
+    static bool check_config();
     bool start();
     void stop();
     void join();
