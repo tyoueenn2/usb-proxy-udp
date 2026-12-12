@@ -31,6 +31,8 @@ tests/device-discovery-test: tests/device_discovery_test.cpp device-libusb.o
 test: all tests/device-discovery-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/config_check_test.cpp -ljsoncpp -o tests/config-check-test
 	./tests/config-check-test
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/config_file_test.cpp -ljsoncpp -o tests/config-file-test
+	./tests/config-file-test
 	timeout 15s ./tests/device-discovery-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/protocol_test.cpp -o tests/protocol-test
 	./tests/protocol-test
@@ -58,4 +60,4 @@ clean:
 	-rm *.o
 	-rm usb-proxy
 	-rm -f usb-replay tests/replay-test tests/ep0-lifecycle-test tests/device-discovery-test
-	-rm -f *.d tests/config-check-test tests/protocol-test tests/click-protocol-test tests/telemetry-test tests/session-tracker-test tests/upx-replay-test tests/mixer-test tests/udp-test
+	-rm -f *.d tests/config-check-test tests/config-file-test tests/protocol-test tests/click-protocol-test tests/telemetry-test tests/session-tracker-test tests/upx-replay-test tests/mixer-test tests/udp-test
