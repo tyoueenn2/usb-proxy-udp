@@ -48,21 +48,39 @@ uint64_t random_epoch() {
 }
 }
 
-bool UdpServer::start() {
-    if(running)return true;
-    stop();
-    std::optional<uint32_t> allowed_ip;
+static bool parse_udp_addresses(sockaddr_in& address, std::optional<uint32_t>& allowed_ip) {
     if(const char* peer=std::getenv("USB_PROXY_PEER")) {
         in_addr allowed{};
         if(inet_pton(AF_INET,peer,&allowed)!=1){fprintf(stderr,"Invalid USB_PROXY_PEER\n");return false;}
         allowed_ip=allowed.s_addr;
     }
-    sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(port);
     const char* bind_ip=std::getenv("USB_PROXY_BIND");
     if(inet_pton(AF_INET,bind_ip?bind_ip:"0.0.0.0",&address.sin_addr)!=1) {
         fprintf(stderr,"Invalid USB_PROXY_BIND\n");
         return false;
     }
+    return true;
+}
+
+bool UdpServer::check_config() {
+    sockaddr_in address{};
+    std::optional<uint32_t> allowed_ip;
+    if (!parse_udp_addresses(address, allowed_ip)) return false;
+    const char* interface_ip = std::getenv("USB_PROXY_BIND");
+    const char* peer = std::getenv("USB_PROXY_PEER");
+    printf("Listen address  %s\n", interface_ip ? interface_ip : "all IPv4 interfaces");
+    printf("Allowed peer    %s\n", peer ? peer : "any (set USB_PROXY_PEER to restrict)");
+    return true;
+}
+
+bool UdpServer::start() {
+    if(running)return true;
+    stop();
+    std::optional<uint32_t> allowed_ip;
+    sockaddr_in address{};
+    address.sin_family=AF_INET;
+    address.sin_port=htons(port);
+    if (!parse_udp_addresses(address, allowed_ip)) return false;
     sockfd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);if(sockfd<0){perror("socket");return false;}
     int size=65536;setsockopt(sockfd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
     if(bind(sockfd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0) {

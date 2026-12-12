@@ -20,3 +20,4 @@ tests/upx-replay-test
 tests/*-sanitized
 usb-replay
 *.jsonl
+tests/config-check-test

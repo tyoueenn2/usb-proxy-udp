@@ -12,6 +12,33 @@ PROXY = Path(__file__).resolve().parents[1] / "usb-proxy"
 
 
 class ProxyStartup(unittest.TestCase):
+    def test_help_and_config_check_leave_no_recording(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recording = Path(directory) / "capture.jsonl"
+            rules = Path(directory) / "rules.json"
+            rules.write_text("{}")
+            for args in (["-h"], ["--help"], ["--check-config", "--enable_injection",
+                         "--injection_file", rules, "--record_usb", recording]):
+                run = subprocess.run([PROXY, *args], cwd=directory, capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("UDP 12345", run.stdout)
+                self.assertFalse(recording.exists())
+            run = subprocess.run([PROXY, "--check-config", "--enable_injection",
+                                  "--injection_file", rules], capture_output=True, text=True, timeout=5,
+                                 env=dict(os.environ, USB_PROXY_BIND="bad-ip"))
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("Invalid USB_PROXY_BIND", run.stderr)
+            rules.write_text('{"control":{"modify":[{"enable":"false"}]}}')
+            run = subprocess.run([PROXY, "--check-config", "--enable_injection",
+                                  "--injection_file", rules], capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("control.modify[0].enable", run.stderr)
+            rules.write_text("{")
+            run = subprocess.run([PROXY, "--check-config", "--enable_injection",
+                                  "--injection_file", rules], capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("Invalid JSON", run.stderr)
+
     def test_rejects_malformed_options_before_opening_hardware(self):
         with tempfile.TemporaryDirectory() as directory:
             recording = Path(directory) / "capture.jsonl"

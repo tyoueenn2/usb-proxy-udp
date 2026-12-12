@@ -12,10 +12,10 @@ std::string hexToAscii(std::string input) {
 
 		std::istringstream iss(substr);
 		iss.flags(std::ios::hex);
-		int i;
-		iss >> i;
+		int i = 0;
+		if (substr.size() != 2 || !(iss >> i)) return {};
 		output = output.replace(pos, 4, 1, char(i));
-		pos = output.find("\\x");
+		pos = output.find("\\x", pos + 1);
 	}
 	return output;
 }
