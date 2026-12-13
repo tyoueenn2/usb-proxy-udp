@@ -12,7 +12,7 @@ void stop_signal(int){stop_requested=1;}
 void interrupt_signal(int){}
 struct Endpoint {
     thread_info info{};
-    std::deque<usb_raw_transfer_io> queue;
+    TransferQueue<usb_raw_transfer_io> queue;
     std::mutex mutex;std::condition_variable cond;
     std::thread worker;std::atomic<bool> stop{false};
     std::atomic<bool> synthetic_pending{false};
@@ -36,7 +36,7 @@ void write_endpoint(Endpoint* e) {
             } else if(e->queue.empty()) {
                 if(!idle||!e->last.inner.length)continue;
                 io=e->last;timed=true;
-            } else {io=e->queue.front();e->queue.pop_front();}
+            } else {e->queue.pop_into(io);}
         }
         e->cond.notify_all();
         int result=usb_raw_ep_write(e->info.fd,&io.inner);

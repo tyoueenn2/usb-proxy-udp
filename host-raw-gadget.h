@@ -2,6 +2,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#include "transfer_queue.h"
 #include <atomic>
 
 #include "misc.h"
@@ -138,7 +139,7 @@ struct thread_info {
 	struct usb_endpoint_descriptor 	endpoint;
 	std::string			transfer_type;
 	std::string			dir;
-	std::deque<usb_raw_transfer_io> *data_queue;
+	TransferQueue<usb_raw_transfer_io> *data_queue;
 	std::mutex			*data_mutex;
 	std::condition_variable		*data_cond;
 	uint32_t			mouse_poll_interval_us;

@@ -17,7 +17,40 @@ std::vector<uint8_t> descriptor(int bits, bool report_id) {
         0x09,0x38,0x15,0x81,0x25,0x7f,0x75,8,0x95,1,0x81,6,0xc0,0xc0});
     return d;
 }
+// Reference bit loop for every supported width and starting alignment.
+// Place each field at the end of an exact-size allocation for sanitizer runs.
+static void field_boundaries() {
+    std::mt19937 random(42);
+    for (int width = 1; width <= 16; ++width) {
+        for (int start = 8; start < 16; ++start) {
+            for (bool sign : {false, true}) {
+                const int range = 1 << width;
+                const int lower = sign ? -range / 2 : 0;
+                const int upper = lower + range - 1;
+                const HidField field{start, width, lower, upper};
+                for (int trial = 0; trial < 64; ++trial) {
+                    std::vector<uint8_t> bytes((start + width + 7) / 8);
+                    for (auto& byte : bytes) byte = uint8_t(random());
+                    auto expected = bytes;
+                    const int value = trial == 0 ? lower : trial == 1 ? upper : lower + int(random() % range);
+                    for (int i = 0; i < width; ++i) {
+                        const int bit = start + i;
+                        const auto mask = 1u << (bit % 8);
+                        auto& byte = expected[bit / 8];
+                        byte = uint8_t((byte & ~mask) | ((uint32_t(value) >> i) & 1 ? mask : 0u));
+                    }
+                    assert(field.put(bytes.data(), value));
+                    assert(bytes == expected && field.get(bytes.data()) == value);
+                    assert(!field.put(bytes.data(), lower - 1) && !field.put(bytes.data(), upper + 1));
+                    assert(bytes == expected);
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    field_boundaries();
     const std::array<uint8_t,16> upx_golden={'U','P','X','1',0xff,0xff,0xff,0xff,
         0xfe,0xc0,0x01,0x40,0xff,0x01,0x05,0};
     assert(!std::memcmp(upx_golden.data(),"UPX1",4));

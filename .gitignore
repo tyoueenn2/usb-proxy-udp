@@ -21,3 +21,4 @@ tests/*-sanitized
 usb-replay
 *.jsonl
 tests/config-check-test
+tests/transfer-queue-test

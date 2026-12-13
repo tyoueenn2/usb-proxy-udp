@@ -8,20 +8,31 @@
 struct MouseCommand { int x=0,y=0,wheel=0,pan=0; uint8_t buttons=0; };
 struct HidField {
     int offset=0, bits=0, minimum=0, maximum=0;
+    // Descriptor validation limits fields to 16 bits. Touch only the one
+    // to three bytes occupied by the field, including at the end of a report.
     int get(const uint8_t* p) const {
         if (!bits) return 0;
-        uint32_t v=0;
-        for(int i=0;i<bits;++i) v |= uint32_t((p[(offset+i)/8]>>((offset+i)%8))&1)<<i;
-        if(minimum<0 && (v & (1u<<(bits-1)))) return int(v)-int(1u<<bits);
-        return int(v);
+        p += offset / 8;
+        const int shift = offset % 8;
+        uint32_t word = p[0];
+        if (shift + bits > 8) word |= uint32_t(p[1]) << 8;
+        if (shift + bits > 16) word |= uint32_t(p[2]) << 16;
+        const uint32_t range = 1u << bits;
+        const auto value = (word >> shift) & (range - 1);
+        return minimum < 0 && (value & (range >> 1)) ? int(value) - int(range) : int(value);
     }
-    bool put(uint8_t* p,int value) const {
-        if(!bits) return value==0;
-        if(value<minimum || value>maximum) return false;
-        for(int i=0;i<bits;++i) {
-            uint8_t mask=uint8_t(1u<<((offset+i)%8));
-            p[(offset+i)/8]=(p[(offset+i)/8]&~mask) | (((uint32_t(value)>>i)&1)?mask:0);
-        }
+    bool put(uint8_t* p, int value) const {
+        if (!bits) return value == 0;
+        if (value < minimum || value > maximum) return false;
+        p += offset / 8;
+        const int shift = offset % 8;
+        const uint32_t mask = ((1u << bits) - 1) << shift;
+        const uint32_t data = (uint32_t(value) << shift) & mask;
+        p[0] = uint8_t((p[0] & ~mask) | data);
+        if (shift + bits > 8)
+            p[1] = uint8_t((p[1] & ~(mask >> 8)) | (data >> 8));
+        if (shift + bits > 16)
+            p[2] = uint8_t((p[2] & ~(mask >> 16)) | (data >> 16));
         return true;
     }
 };

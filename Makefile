@@ -36,6 +36,8 @@ test: all tests/device-discovery-test
 	timeout 15s ./tests/device-discovery-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/protocol_test.cpp -o tests/protocol-test
 	./tests/protocol-test
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/transfer_queue_test.cpp -o tests/transfer-queue-test
+	./tests/transfer-queue-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/click_protocol_test.cpp -o tests/click-protocol-test
 	./tests/click-protocol-test
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I. tests/telemetry_test.cpp -o tests/telemetry-test
@@ -60,4 +62,4 @@ clean:
 	-rm *.o
 	-rm usb-proxy
 	-rm -f usb-replay tests/replay-test tests/ep0-lifecycle-test tests/device-discovery-test
-	-rm -f *.d tests/config-check-test tests/config-file-test tests/protocol-test tests/click-protocol-test tests/telemetry-test tests/session-tracker-test tests/upx-replay-test tests/mixer-test tests/udp-test
+	-rm -f *.d tests/config-check-test tests/config-file-test tests/protocol-test tests/transfer-queue-test tests/click-protocol-test tests/telemetry-test tests/session-tracker-test tests/upx-replay-test tests/mixer-test tests/udp-test

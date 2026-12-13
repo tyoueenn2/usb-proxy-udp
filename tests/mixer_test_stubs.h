@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include "transfer_queue.h"
 #include <mutex>
 
 constexpr size_t MAX_TRANSFER_SIZE=4096;
@@ -23,7 +24,7 @@ struct usb_raw_transfer_io {
 };
 struct thread_info {
     int ep_num=0;usb_endpoint_descriptor endpoint{};
-    std::deque<usb_raw_transfer_io>* data_queue=nullptr;std::mutex* data_mutex=nullptr;
+    TransferQueue<usb_raw_transfer_io>* data_queue=nullptr;std::mutex* data_mutex=nullptr;
     std::condition_variable* data_cond=nullptr;uint32_t mouse_poll_interval_us=0;
     bool mouse_endpoint=false;std::atomic<bool>* mouse_synthetic_pending=nullptr;
 };
