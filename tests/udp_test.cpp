@@ -20,7 +20,7 @@ struct Written {
     std::chrono::steady_clock::time_point at{};
 };
 struct Fixture {
-    std::deque<usb_raw_transfer_io> queue;
+    TransferQueue<usb_raw_transfer_io> queue;
     std::mutex queue_mutex,written_mutex;std::condition_variable cond;
     thread_info info{};UdpServer server{19345};int fd=-1;uint32_t sequence=1;
     std::atomic<bool> stop{false},paused{false},fail_next_synthetic{false},pending{false};std::thread writer;
@@ -309,7 +309,7 @@ void no_endpoint_statuses() {
 
     // Readiness recovery, layout replacement and writer failures do not make
     // the accepted replacement terminal.
-    std::deque<usb_raw_transfer_io> queue;std::mutex mutex;std::condition_variable cond;
+    TransferQueue<usb_raw_transfer_io> queue;std::mutex mutex;std::condition_variable cond;
     std::atomic<bool> pending{false};thread_info info{};info.ep_num=1;info.endpoint.bEndpointAddress=0x81;
     info.data_queue=&queue;info.data_mutex=&mutex;info.data_cond=&cond;info.mouse_poll_interval_us=1000;
     info.mouse_synthetic_pending=&pending;set_mouse_protocol(0,true);register_mouse_endpoint(&info,0);

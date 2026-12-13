@@ -104,7 +104,7 @@ void *ep_loop_write(void *arg) {
 	struct usb_endpoint_descriptor ep = thread_info.endpoint;
 	std::string transfer_type = thread_info.transfer_type;
 	std::string dir = thread_info.dir;
-	std::deque<usb_raw_transfer_io> *data_queue = thread_info.data_queue;
+	TransferQueue<usb_raw_transfer_io> *data_queue = thread_info.data_queue;
 	std::mutex *data_mutex = thread_info.data_mutex;
 	const bool managed_mouse = thread_info.mouse_endpoint && transfer_type == "int" &&
 		(ep.bEndpointAddress & USB_DIR_IN);
@@ -132,8 +132,7 @@ void *ep_loop_write(void *arg) {
 			if (!take_mouse_report(ep.bEndpointAddress, io)) continue;
 		} else {
 			if (data_queue->empty()) { lock.unlock(); continue; }
-			io = data_queue->front();
-			data_queue->pop_front();
+			data_queue->pop_into(io);
 			lock.unlock();
 			thread_info.data_cond->notify_all();
 		}
@@ -204,7 +203,7 @@ void *ep_loop_read(void *arg) {
 	struct usb_endpoint_descriptor ep = thread_info.endpoint;
 	std::string transfer_type = thread_info.transfer_type;
 	std::string dir = thread_info.dir;
-	std::deque<usb_raw_transfer_io> *data_queue = thread_info.data_queue;
+	TransferQueue<usb_raw_transfer_io> *data_queue = thread_info.data_queue;
 	std::mutex *data_mutex = thread_info.data_mutex;
 
 	printf("Start reading thread for EP%02x, thread id(%d)\n",
@@ -225,9 +224,9 @@ void *ep_loop_read(void *arg) {
 			{
 				std::unique_lock<std::mutex> lock(*data_mutex);
 				thread_info.data_cond->wait_for(lock, std::chrono::milliseconds(20),
-					[&]{ return data_queue->size() < 32 || please_stop_eps; });
+					[&]{ return data_queue->size() < data_queue->capacity || please_stop_eps; });
 				if (please_stop_eps) break;
-				if (data_queue->size() >= 32) continue;
+				if (data_queue->size() >= data_queue->capacity) continue;
 			}
 			// The mouse hot path receives into the report buffer without a heap allocation.
 			int rv;
@@ -256,7 +255,7 @@ void *ep_loop_read(void *arg) {
 					queue_physical_mouse_report(ep.bEndpointAddress, io);
 
 				std::unique_lock<std::mutex> lock(*data_mutex);
-				while (data_queue->size() >= 32 && !please_stop_eps)
+				while (data_queue->size() >= data_queue->capacity && !please_stop_eps)
 					thread_info.data_cond->wait_for(lock, std::chrono::milliseconds(20));
 				if (please_stop_eps) { delete[] data; break; }
 				data_queue->push_back(io);
@@ -351,7 +350,7 @@ void process_eps(int fd, int config, int interface, int altsetting) {
 
 		ep->thread_info.fd = fd;
 		ep->thread_info.endpoint = ep->endpoint;
-		ep->thread_info.data_queue = new std::deque<usb_raw_transfer_io>;
+		ep->thread_info.data_queue = new TransferQueue<usb_raw_transfer_io>;
 		ep->thread_info.data_mutex = new std::mutex;
 		ep->thread_info.data_cond = new std::condition_variable;
 		ep->thread_info.mouse_endpoint = false;

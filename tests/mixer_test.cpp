@@ -40,7 +40,7 @@ std::vector<uint8_t> report_descriptor() {
 struct Fixture {
     static constexpr uint8_t address=0x81;
     thread_info info{};
-    std::deque<usb_raw_transfer_io> physical_queue;
+    TransferQueue<usb_raw_transfer_io> physical_queue;
     std::mutex mutex;std::condition_variable cond;std::atomic<bool> pending{false};
     uint64_t received=0;
 

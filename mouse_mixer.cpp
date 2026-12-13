@@ -765,7 +765,7 @@ bool take_mouse_report(uint8_t address,usb_raw_transfer_io& io) {
     } else if(have_synthetic)standalone=true;
 
     if(!standalone&&have_physical) {
-        io=physical.front();physical.pop_front();endpoint.info->data_cond->notify_all();
+        physical.pop_into(io);endpoint.info->data_cond->notify_all();
         io.mouse_managed=1;io.mouse_physical=1;
         bool compatible=io.mouse_physical_match&&io.mouse_generation==endpoint.generation;
         uint8_t persistent=endpoint.persistent_buttons,scheduled=endpoint.scheduled_buttons;

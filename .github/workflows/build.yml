@@ -26,6 +26,8 @@ jobs:
           - {runner: ubuntu-24.04-arm, compiler: GCC, cxx: g++}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -39,6 +41,29 @@ jobs:
         run: |
           set -o pipefail
           make test CXX=${{ matrix.cxx }} 2>&1 | tee test-output.log
+      - name: Compare physical report processing with the PR base
+        if: github.event_name == 'pull_request' && matrix.compiler == 'GCC'
+        shell: bash
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- mouse_mixer.cpp mouse_protocol.h transfer_queue.h tests/report_benchmark.cpp; then
+            exit 0
+          fi
+          bench=$(mktemp -d)
+          mkdir "$bench/base"
+          git archive HEAD^1 | tar -x -C "$bench/base"
+          # Keep the driver outside tests/ so quoted includes resolve against each revision.
+          cp tests/report_benchmark.cpp "$bench/driver.cpp"
+          for version in base current; do
+            src=.
+            if [[ "$version" == base ]]; then src="$bench/base"; fi
+            g++ -std=c++17 -O2 -DMOUSE_MIXER_TEST_STUBS -I"$src" -I"$src/tests" \
+              "$bench/driver.cpp" "$src/mouse_mixer.cpp" -pthread -o "$bench/$version-test"
+          done
+          # Report timings without a noisy wall-clock pass threshold.
+          for version in base current current base; do
+            echo "$version"
+            "$bench/$version-test"
+          done
       - name: HID, movement, recording and USB lifecycle sanitizers
         if: matrix.compiler == 'Clang'
         shell: bash
@@ -49,6 +74,8 @@ jobs:
           exec > >(tee sanitizer-output.log) 2>&1
           ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/protocol_test.cpp -o tests/protocol-test-sanitized
           ./tests/protocol-test-sanitized
+          ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/transfer_queue_test.cpp -o tests/transfer-queue-sanitized
+          ./tests/transfer-queue-sanitized
           ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DMOUSE_MIXER_TEST_STUBS -I. -Itests tests/mixer_test.cpp mouse_mixer.cpp -pthread -o tests/mixer-test-sanitized
           ./tests/mixer-test-sanitized
           ${{ matrix.cxx }} -std=c++17 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. tests/replay_test.cpp usb_capture.cpp -pthread -ljsoncpp -o tests/replay-test-sanitized
