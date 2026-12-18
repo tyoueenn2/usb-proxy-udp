@@ -269,6 +269,10 @@ Before opening USB devices or starting network communication, check the configur
 
 The configuration checker validates enabled configuration files, network settings, and applicable rules.
 
+![Terminal showing a successful configuration check with UDP port 12345 and a restricted controller address](docs/images/configuration-check.png)
+
+This example sets `USB_PROXY_PEER` to `192.168.1.10`. The check validates settings without opening a USB device or testing network connectivity.
+
 To view all available command-line options, run
 
 ```bash
