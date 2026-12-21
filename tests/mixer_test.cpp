@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <future>
 #include <vector>
 
 #ifdef MOUSE_MIXER_TEST_STUBS
@@ -79,6 +80,28 @@ struct Fixture {
         assert(enqueue_report(command,persistent,scheduled,kind,latest,9,command_id,index,button)==EnqueueResult::Ok);
     }
 };
+
+void idle_writer_publication() {
+    Fixture f;
+    std::unique_lock<std::mutex> lock(f.mutex);
+    std::promise<void> started;
+    auto ready=started.get_future();
+    auto producer=std::async(std::launch::async,[&] {
+        MouseCommand motion;motion.x=1;
+        started.set_value();
+        f.enqueue(motion,0,0,REPORT_MOVEMENT,true);
+    });
+    ready.wait();
+    // The flag must stay false while the writer holds the predicate mutex.
+    auto state=producer.wait_for(std::chrono::milliseconds(10));
+    bool early=f.pending.load();
+    lock.unlock();
+    producer.get();
+    assert(state==std::future_status::timeout&&!early&&f.pending.load());
+    auto report=f.take();
+    assert(report.synthetic_x==1);
+    f.complete(report);
+}
 
 void physical_order_and_fusion() {
     Fixture f;MouseCommand movement;movement.x=10;f.enqueue(movement,0,0,REPORT_MOVEMENT,true);
@@ -606,6 +629,7 @@ void guidance_keeps_the_hand_in_control() {
 
 int main() {
     set_mouse_mixer_clock_for_test(fake_clock);
+    idle_writer_publication();
     transaction_writer_accounting();
     scheduler_deadlines_and_notifications();
     physical_order_and_fusion();independent_button_masks_and_edges();

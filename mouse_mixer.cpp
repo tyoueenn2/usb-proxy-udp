@@ -710,7 +710,13 @@ EnqueueResult enqueue_report(MouseCommand command,uint8_t persistent,uint8_t sch
     item.physical_barrier=endpoint.physical_barrier;
     item.session=session;item.command_id=command_id;item.click_index=click_index;item.remaining=command;
     item.persistent=persistent;item.scheduled=scheduled;item.click_button=click_button;
-    item.guard_activity=expected_activity;item.kind=kind;item.latest=latest;endpoint.synthetic.push_back(item);update_pending(endpoint);
+    item.guard_activity=expected_activity;item.kind=kind;item.latest=latest;endpoint.synthetic.push_back(item);
+    {
+        // Serialize publication with the writer's check and transition to sleep.
+        // Keep the registry -> data lock order used by take_mouse_report.
+        std::lock_guard<std::mutex> queue_lock(*endpoint.info->data_mutex);
+        update_pending(endpoint);
+    }
     endpoint.info->data_cond->notify_all();return EnqueueResult::Ok;
 }
 
